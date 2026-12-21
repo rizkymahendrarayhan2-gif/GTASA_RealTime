@@ -129,15 +129,65 @@ short ToGtaWeather(int code) {
     return 8;
 }
 
+bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
+    JNIEnv* env = aml ? aml->GetJNIEnvironment() : nullptr;
+    if (!env) return false;
+
+    jclass calendarCls = env->FindClass("java/util/Calendar");
+    if (!calendarCls || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
+
+    jmethodID getInstance = env->GetStaticMethodID(
+        calendarCls, "getInstance", "()Ljava/util/Calendar;");
+    jmethodID getValue = env->GetMethodID(calendarCls, "get", "(I)I");
+    if (!getInstance || !getValue || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(calendarCls);
+        return false;
+    }
+
+    jobject calendar = env->CallStaticObjectMethod(calendarCls, getInstance);
+    if (env->ExceptionCheck() || !calendar) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(calendarCls);
+        return false;
+    }
+
+    // java.util.Calendar fields: DAY_OF_MONTH=5, HOUR_OF_DAY=11, MINUTE=12.
+    jint h = env->CallIntMethod(calendar, getValue, 11);
+    jint m = env->CallIntMethod(calendar, getValue, 12);
+    jint d = env->CallIntMethod(calendar, getValue, 5);
+    bool failed = env->ExceptionCheck();
+    if (failed) env->ExceptionClear();
+
+    env->DeleteLocalRef(calendar);
+    env->DeleteLocalRef(calendarCls);
+    if (failed || h < 0 || h > 23 || m < 0 || m > 59 || d < 1 || d > 31)
+        return false;
+
+    hour = static_cast<uint8_t>(h);
+    minute = static_cast<uint8_t>(m);
+    day = static_cast<uint8_t>(d);
+    return true;
+}
+
 void SyncClock() {
 #if defined(AML64)
     if (!g_enabled || !g_syncClock || !g_game) return;
+
+    uint8_t hour = 0, minute = 0, day = 1;
+    if (!GetAndroidLocalClock(hour, minute, day)) {
+        logger->Error("Could not read local time from Android Calendar.");
+        return;
+    }
+
     using Fn = void (*)(uint8_t, uint8_t, uint8_t);
     auto setClock = reinterpret_cast<Fn>(g_game + kSetGameClockRva);
-    std::time_t now = std::time(nullptr);
-    std::tm local{};
-    localtime_r(&now, &local);
-    setClock((uint8_t)local.tm_hour, (uint8_t)local.tm_min, (uint8_t)local.tm_sec);
+    setClock(hour, minute, day);
+    logger->Info("Clock synchronized from Android local time: %02u:%02u (day %u).",
+                 hour, minute, day);
 #else
     if (g_syncClock) logger->Info("ARM32 clock sync skipped: function RVA is not verified.");
 #endif
