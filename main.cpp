@@ -20,6 +20,7 @@ bool g_enabled = true, g_syncClock = true, g_syncWeather = true;
 // They are only valid for that exact game binary.
 constexpr uintptr_t kSetGameClockRva = 0x04c1da0;
 constexpr uintptr_t kForceWeatherRva = 0x06f24d8;
+#endif
 }
 
 bool HasLocationPermission(JNIEnv* env, jobject context) {
