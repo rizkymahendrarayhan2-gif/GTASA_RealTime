@@ -1,0 +1,185 @@
+#include <mod/amlmod.h>
+#include <mod/logger.h>
+#include <mod/config.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <cstdint>
+
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.1, GTASA RealTime)
+NEEDGAME(com.rockstargames.gtasa)
+
+namespace {
+constexpr const char* kSettings = "Settings";
+uintptr_t g_game = 0;
+bool g_enabled = true, g_syncClock = true, g_syncWeather = true;
+
+#if defined(AML64)
+// RVAs found in the supplied arm64 libGTASA.so symbol table.
+// They are only valid for that exact game binary.
+constexpr uintptr_t kSetGameClockRva = 0x04c1da0;
+constexpr uintptr_t kForceWeatherRva = 0x06f24d8;
+}
+
+bool HasLocationPermission(JNIEnv* env, jobject context) {
+    if (!env || !context) return false;
+    jclass cls = env->GetObjectClass(context);
+    if (!cls) return false;
+    jmethodID check = env->GetMethodID(cls, "checkSelfPermission", "(Ljava/lang/String;)I");
+    if (!check) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return false;
+    }
+    const char* permissions[] = {
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION"
+    };
+    bool granted = false;
+    for (const char* permission : permissions) {
+        jstring name = env->NewStringUTF(permission);
+        jint result = env->CallIntMethod(context, check, name);
+        env->DeleteLocalRef(name);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
+        if (result == 0) { granted = true; break; }
+    }
+    env->DeleteLocalRef(cls);
+    return granted;
+}
+
+bool GetLastKnownCoordinates(double& lat, double& lon) {
+    JNIEnv* env = aml ? aml->GetJNIEnvironment() : nullptr;
+    jobject context = aml ? aml->GetAppContextObject() : nullptr;
+    if (!env || !context || !HasLocationPermission(env, context)) return false;
+
+    jclass contextCls = env->GetObjectClass(context);
+    jmethodID getService = env->GetMethodID(
+        contextCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    if (!getService) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(contextCls);
+        return false;
+    }
+    jstring service = env->NewStringUTF("location");
+    jobject manager = env->CallObjectMethod(context, getService, service);
+    env->DeleteLocalRef(service);
+    env->DeleteLocalRef(contextCls);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return false; }
+    if (!manager) return false;
+
+    jclass managerCls = env->GetObjectClass(manager);
+    jmethodID lastKnown = env->GetMethodID(
+        managerCls, "getLastKnownLocation",
+        "(Ljava/lang/String;)Landroid/location/Location;");
+    if (!lastKnown) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(managerCls);
+        env->DeleteLocalRef(manager);
+        return false;
+    }
+    const char* providers[] = {"gps", "network", "passive"};
+    jobject location = nullptr;
+    for (const char* provider : providers) {
+        jstring name = env->NewStringUTF(provider);
+        location = env->CallObjectMethod(manager, lastKnown, name);
+        env->DeleteLocalRef(name);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); location = nullptr; }
+        if (location) break;
+    }
+    env->DeleteLocalRef(managerCls);
+    env->DeleteLocalRef(manager);
+    if (!location) return false;
+
+    jclass locCls = env->GetObjectClass(location);
+    jmethodID getLat = env->GetMethodID(locCls, "getLatitude", "()D");
+    jmethodID getLon = env->GetMethodID(locCls, "getLongitude", "()D");
+    if (!getLat || !getLon) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(locCls);
+        env->DeleteLocalRef(location);
+        return false;
+    }
+    lat = env->CallDoubleMethod(location, getLat);
+    lon = env->CallDoubleMethod(location, getLon);
+    bool failed = env->ExceptionCheck();
+    if (failed) env->ExceptionClear();
+    env->DeleteLocalRef(locCls);
+    env->DeleteLocalRef(location);
+    return !failed && lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0;
+}
+
+int ReadWeatherCode(const char* json) {
+    const char* p = json ? std::strstr(json, "\"weather_code\"") : nullptr;
+    if (!p || !(p = std::strchr(p, ':'))) return -1;
+    ++p;
+    while (*p == ' ' || *p == '\t') ++p;
+    return (*p >= '0' && *p <= '9') ? std::atoi(p) : -1;
+}
+
+short ToGtaWeather(int code) {
+    if (code == 0) return 5;
+    if (code >= 1 && code <= 3) return 8;
+    if (code == 45 || code == 48) return 19;
+    if (code >= 51 && code <= 67) return 13;
+    if (code >= 71 && code <= 77) return 8;
+    if (code >= 80 && code <= 82) return 13;
+    if (code >= 95 && code <= 99) return 18;
+    return 8;
+}
+
+void SyncClock() {
+#if defined(AML64)
+    if (!g_enabled || !g_syncClock || !g_game) return;
+    using Fn = void (*)(uint8_t, uint8_t, uint8_t);
+    auto setClock = reinterpret_cast<Fn>(g_game + kSetGameClockRva);
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    setClock((uint8_t)local.tm_hour, (uint8_t)local.tm_min, (uint8_t)local.tm_sec);
+#else
+    if (g_syncClock) logger->Info("ARM32 clock sync skipped: function RVA is not verified.");
+#endif
+}
+
+void SyncWeather() {
+    if (!g_enabled || !g_syncWeather) return;
+#if defined(AML64)
+    double lat = 0.0, lon = 0.0;
+    if (!GetLastKnownCoordinates(lat, lon)) {
+        logger->Info("No permitted last-known location; weather sync skipped.");
+        return;
+    }
+    char url[512], response[4096]{};
+    std::snprintf(url, sizeof(url),
+        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code",
+        lat, lon);
+    if (!aml->DownloadFileToData(url, response, sizeof(response))) {
+        logger->Info("Weather download failed; check internet and AML download settings.");
+        return;
+    }
+    int code = ReadWeatherCode(response);
+    if (code < 0) { logger->Info("Weather JSON parse failed."); return; }
+    using Fn = void (*)(short);
+    auto forceWeather = reinterpret_cast<Fn>(g_game + kForceWeatherRva);
+    forceWeather(ToGtaWeather(code));
+#else
+    logger->Info("ARM32 weather sync skipped: function RVA is not verified.");
+#endif
+}
+} // namespace
+
+ON_MOD_LOAD() {
+    logger->SetTag("RealTime World");
+    if (!aml) { logger->Error("AML interface unavailable."); return; }
+    g_game = aml->GetLib("libGTASA.so");
+    if (!g_game) { logger->Error("libGTASA.so not found."); return; }
+
+    g_enabled = cfg->GetBool("Enabled", true, kSettings);
+    g_syncClock = cfg->GetBool("SyncClock", true, kSettings);
+    g_syncWeather = cfg->GetBool("SyncWeather", true, kSettings);
+
+    SyncClock();
+    SyncWeather();
+    logger->Info("Loaded: initial one-time synchronization completed.");
+}
