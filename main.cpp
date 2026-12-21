@@ -168,7 +168,6 @@ void SyncWeather() {
     logger->Info("ARM32 weather sync skipped: function RVA is not verified.");
 #endif
 }
-} // namespace
 
 ON_MOD_LOAD() {
     logger->SetTag("RealTime World");
