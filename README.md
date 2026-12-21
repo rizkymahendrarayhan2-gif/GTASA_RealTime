@@ -3,11 +3,12 @@
 Experimental AndroidModLoader source project for GTA:SA Android.
 
 ## Current source package
-The initial source package is available in the ChatGPT conversation attachment named GTASA_RealTime_source.zip. It contains:
-- main.cpp
-- Android.mk
-- Application.mk
-- README.md
+The repository contains:
+- `main.cpp` — initial AML plugin source
+- `Android.mk` — NDK shared-library build script
+- `Application.mk` — ARM32 and ARM64 ABI targets
+- `include/mod/HEADERS_REQUIRED.txt` — required AML SDK header note
+- `.gitignore` — ignores generated build output
 
 ## Important status
 This is experimental source, not a tested release binary. No .so is included.
