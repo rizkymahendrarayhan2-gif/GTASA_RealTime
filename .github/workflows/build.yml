@@ -36,6 +36,10 @@ jobs:
           fi
           mkdir -p include/mod
           cp -a "$(dirname "$HEADER")/." include/mod/
+          for source in logger.cpp config.cpp flogger.cpp; do
+            test -f "external/AndroidModLoader/mod/$source"
+            cp "external/AndroidModLoader/mod/$source" include/mod/
+          done
           test -f include/mod/amlmod.h
           test -f include/mod/logger.h
           test -f include/mod/config.h
