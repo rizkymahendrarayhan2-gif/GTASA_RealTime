@@ -1,0 +1,3 @@
+Copy the official AndroidModLoader headers into this directory before building.
+Required headers include amlmod.h, logger.h, config.h, and their dependencies.
+Do not replace these with guessed declarations; use headers matching the installed AML version.
