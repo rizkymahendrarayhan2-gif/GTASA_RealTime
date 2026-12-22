@@ -7,6 +7,7 @@ ARM64 AML plugin source for GTA:SA Android 2.10.
 - Adds a `RealTime World` settings tab through SA Utils, accessible from the game's Settings screen from both the main menu and pause menu.
 - Provides persistent `Enable`, `Sync Time`, and `Sync Weather` ON/OFF toggles (all default to ON).
 - Fetches current weather from Open-Meteo and maps it to GTA:SA weather.
+- Checks for weather changes every 15 minutes on a background worker; only changed weather is applied on the game thread, keeping network I/O out of the frame hook.
 - Stores the last successfully fetched weather code in AML persistent storage for offline fallback.
 - Does not require GTA:SA location permission: weather coordinates are read from the mod INI.
 
@@ -26,7 +27,7 @@ The default coordinates are an approximate Bekasi city-center location. Change t
 - ARM64 only (`arm64-v8a`), targeting the supplied GTA:SA Android 2.10 ARM64 binary.
 - Requires SA Utils 1.4.0 or newer for the in-game settings tab.
 - Game function RVAs are specific to that exact `libGTASA.so`; other game builds may not be compatible.
-- Weather is fetched on plugin load; the last successful weather code is cached and can be applied offline. Offline mode cannot obtain newly changing weather.
+- Weather is checked online at startup and every 15 minutes while enabled. If the reported weather code changes, it is queued and applied on the game thread. The last successful code is cached and used offline; offline mode cannot detect new real-world changes.
 - Weather code mapping to GTA:SA weather IDs is approximate.
 - The game clock/weather behavior still requires testing in the actual game on device.
 
