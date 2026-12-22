@@ -1,23 +1,31 @@
 # RealTime World — GTA San Andreas Android AML mod
 
-Experimental AndroidModLoader source project for GTA:SA Android.
+ARM64 AML plugin source for GTA:SA Android 2.10.
 
-## Current source package
-The repository contains:
-- `main.cpp` — initial AML plugin source
-- `Android.mk` — NDK shared-library build script
-- `Application.mk` — ARM32 and ARM64 ABI targets
-- `include/mod/HEADERS_REQUIRED.txt` — required AML SDK header note
-- `.gitignore` — ignores generated build output
+## Features
+- Synchronizes the GTA clock to Android's local device time.
+- Fetches current weather from Open-Meteo and maps it to GTA:SA weather.
+- Stores the last successfully fetched weather code in AML persistent storage for offline fallback.
+- Does not require GTA:SA location permission: weather coordinates are read from the mod INI.
 
-## Important status
-This is experimental source, not a tested release binary. No .so is included.
+## Weather coordinates
+The `Settings` section accepts:
+```ini
+[Settings]
+Enabled = true
+SyncClock = true
+SyncWeather = true
+Latitude = -6.2383
+Longitude = 106.9756
+```
+The default coordinates are an approximate Bekasi city-center location. Change them to the desired location. The plugin no longer attempts to read GPS or request Android location permission.
 
-- ARM64 function RVAs were identified from the supplied libGTASA64.so symbol table and must match the exact game build.
-- ARM32 game-memory calls are intentionally disabled because the supplied 32-bit library is stripped and matching function addresses have not been verified.
-- The current source performs one synchronization pass on mod load; it does not yet implement periodic updates.
-- Location permission must already be granted to the GTA:SA host app.
-- Weather mapping from Open-Meteo codes to GTA:SA weather IDs is approximate.
+## Compatibility and limitations
+- ARM64 only (`arm64-v8a`), targeting the supplied GTA:SA Android 2.10 ARM64 binary.
+- Game function RVAs are specific to that exact `libGTASA.so`; other game builds may not be compatible.
+- Weather is fetched on plugin load; the last successful weather code is cached and can be applied offline. Offline mode cannot obtain newly changing weather.
+- Weather code mapping to GTA:SA weather IDs is approximate.
+- The game clock/weather behavior still requires testing in the actual game on device.
 
 ## Build
-Install Android NDK and AML mod headers, then build with ndk-build using the included Android.mk and Application.mk.
+Build with Android NDK r27c and the AML SDK headers using the included GitHub Actions workflow.
