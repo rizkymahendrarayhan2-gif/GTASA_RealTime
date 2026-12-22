@@ -6,6 +6,8 @@
 #include <cstring>
 #include <ctime>
 #include <cstdint>
+#include <atomic>
+#include <chrono>
 
 MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.1, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
@@ -14,12 +16,16 @@ namespace {
 constexpr const char* kSettings = "Settings";
 uintptr_t g_game = 0;
 bool g_enabled = true, g_syncClock = true, g_syncWeather = true;
+std::atomic<int> g_pendingWeather{-1};
+std::chrono::steady_clock::time_point g_lastClockSync{};
+
 
 #if defined(AML64)
 // RVAs found in the supplied arm64 libGTASA.so symbol table.
 // They are only valid for that exact game binary.
 constexpr uintptr_t kSetGameClockRva = 0x04c1da0;
-constexpr uintptr_t kForceWeatherRva = 0x06f24d8;
+constexpr uintptr_t kForceWeatherNowRva = 0x06f24e8;
+constexpr uintptr_t kClockUpdateRva = 0x04c20a4;
 #endif
 }
 
@@ -211,11 +217,32 @@ void SyncWeather() {
     }
     int code = ReadWeatherCode(response);
     if (code < 0) { logger->Info("Weather JSON parse failed."); return; }
-    using Fn = void (*)(short);
-    auto forceWeather = reinterpret_cast<Fn>(g_game + kForceWeatherRva);
-    forceWeather(ToGtaWeather(code));
+    g_pendingWeather.store(code);
 #else
     logger->Info("ARM32 weather sync skipped: function RVA is not verified.");
+#endif
+}
+
+DECL_HOOKv(ClockUpdate) {
+    ClockUpdate();
+#if defined(AML64)
+    if (!g_enabled) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (g_syncClock && (g_lastClockSync.time_since_epoch().count() == 0 ||
+        now - g_lastClockSync >= std::chrono::seconds(2))) {
+        g_lastClockSync = now;
+        SyncClock();
+    }
+    if (g_syncWeather) {
+        const int code = g_pendingWeather.exchange(-1);
+        if (code >= 0) {
+            using Fn = void (*)(short);
+            reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(ToGtaWeather(code));
+            aml->MLSSetInt("cached_weather_code", code);
+            aml->MLSSaveFile();
+            logger->Info("Weather applied and cached (Open-Meteo code %d).", code);
+        }
+    }
 #endif
 }
 
@@ -229,7 +256,19 @@ ON_MOD_LOAD() {
     g_syncClock = cfg->GetBool("SyncClock", true, kSettings);
     g_syncWeather = cfg->GetBool("SyncWeather", true, kSettings);
 
+#if defined(AML64)
+    if (g_syncWeather) {
+        int32_t cached = -1;
+        if (aml->MLSGetInt("cached_weather_code", &cached) && cached >= 0) {
+            g_pendingWeather.store(cached);
+            logger->Info("Cached offline weather loaded.");
+        }
+        SyncWeather();
+    }
+    HOOK(ClockUpdate, g_game + kClockUpdateRva);
     SyncClock();
-    SyncWeather();
-    logger->Info("Loaded: initial one-time synchronization completed.");
+    logger->Info("Loaded: game-loop clock sync and cached/online weather enabled."); 
+#else
+    logger->Error("This build only supports the verified ARM64 game binary.");
+#endif
 }
