@@ -29,3 +29,6 @@ The default coordinates are an approximate Bekasi city-center location. Change t
 
 ## Build
 Build with Android NDK r27c and the AML SDK headers using the included GitHub Actions workflow.
+
+
+Build revision: online weather is prioritized; cached weather is fallback only.
