@@ -1,6 +1,7 @@
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <mod/config.h>
+#include "isautils.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,12 +13,29 @@
 MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.1, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
+BEGIN_DEPLIST()
+    ADD_DEPENDENCY_VER(net.rusjj.aml, 1.2)
+    ADD_DEPENDENCY_VER(net.rusjj.gtasa.utils, 1.4.0)
+END_DEPLIST()
+
 namespace {
 constexpr const char* kSettings = "Settings";
 uintptr_t g_game = 0;
 bool g_enabled = true, g_syncClock = true, g_syncWeather = true;
 std::atomic<int> g_pendingWeather{-1};
 int g_lastClockKey = -1;
+ISAUtils* sautils = nullptr;
+
+enum class ToggleSetting : intptr_t {
+    Enable = 0,
+    SyncClock = 1,
+    SyncWeather = 2
+};
+
+const char* kOnOff[] = {
+    "FEM_OFF",
+    "FEM_ON"
+};
 
 
 #if defined(AML64)
@@ -157,32 +175,98 @@ DECL_HOOKv(ClockUpdate) {
 #endif
 }
 
+void QueueCachedWeather() {
+    if (!aml || !g_enabled || !g_syncWeather) return;
+    int32_t cached = -1;
+    if (aml->MLSGetInt("cached_weather_code", &cached) && cached >= 0) {
+        g_pendingWeather.store(cached);
+        logger->Info("Cached weather queued.");
+    }
+}
+
+void OnToggleChanged(int oldValue, int newValue, void* data) {
+    const auto setting = static_cast<ToggleSetting>(reinterpret_cast<intptr_t>(data));
+    const bool enabled = (newValue != 0);
+
+    switch (setting) {
+        case ToggleSetting::Enable:
+            g_enabled = enabled;
+            aml->MLSSetInt("RTWEnabled", g_enabled ? 1 : 0);
+            break;
+        case ToggleSetting::SyncClock:
+            g_syncClock = enabled;
+            aml->MLSSetInt("RTWSyncClock", g_syncClock ? 1 : 0);
+            g_lastClockKey = -1;
+            break;
+        case ToggleSetting::SyncWeather:
+            g_syncWeather = enabled;
+            aml->MLSSetInt("RTWSyncWeather", g_syncWeather ? 1 : 0);
+            if (!g_syncWeather) g_pendingWeather.store(-1);
+            break;
+    }
+
+    aml->MLSSaveFile();
+
+    if (!g_enabled || !g_syncWeather) {
+        g_pendingWeather.store(-1);
+    } else if (setting == ToggleSetting::Enable ||
+               setting == ToggleSetting::SyncWeather) {
+        // Re-enabling weather applies the last cached value immediately.
+        // A fresh online request is made on the next game launch.
+        QueueCachedWeather();
+    }
+
+    if (g_enabled && g_syncClock) SyncClock();
+}
+
 ON_MOD_LOAD() {
     logger->SetTag("RealTime World");
+    if (!aml) logger->Error("AML interface unavailable.");
+}
+
+extern "C" void OnAllModsLoaded() {
+    logger->SetTag("RealTime World");
     if (!aml) { logger->Error("AML interface unavailable."); return; }
+
     g_game = aml->GetLib("libGTASA.so");
     if (!g_game) { logger->Error("libGTASA.so not found."); return; }
 
-    g_enabled = cfg->GetBool("Enabled", true, kSettings);
-    g_syncClock = cfg->GetBool("SyncClock", true, kSettings);
-    g_syncWeather = cfg->GetBool("SyncWeather", true, kSettings);
+    g_enabled = cfg ? cfg->GetBool("Enabled", true, kSettings) : true;
+    g_syncClock = cfg ? cfg->GetBool("SyncClock", true, kSettings) : true;
+    g_syncWeather = cfg ? cfg->GetBool("SyncWeather", true, kSettings) : true;
+
+    int32_t stored = 0;
+    if (aml->MLSGetInt("RTWEnabled", &stored)) g_enabled = (stored != 0);
+    if (aml->MLSGetInt("RTWSyncClock", &stored)) g_syncClock = (stored != 0);
+    if (aml->MLSGetInt("RTWSyncWeather", &stored)) g_syncWeather = (stored != 0);
 
 #if defined(AML64)
-    if (g_syncWeather) {
-        // Online weather always has priority. Queue cached weather only if
-        // the live request fails, so stale data cannot overwrite fresh data.
-        const bool onlineWeatherLoaded = SyncWeather();
-        if (!onlineWeatherLoaded) {
-            int32_t cached = -1;
-            if (aml->MLSGetInt("cached_weather_code", &cached) && cached >= 0) {
-                g_pendingWeather.store(cached);
-                logger->Info("Online weather unavailable; cached offline weather queued as fallback.");
-            }
-        }
+    sautils = reinterpret_cast<ISAUtils*>(GetInterface("SAUtils"));
+    if (sautils) {
+        const eTypeOfSettings tab = sautils->AddSettingsTab("RealTime World");
+        sautils->AddClickableItem(tab, "Enable", g_enabled ? 1 : 0,
+            0, 1, kOnOff, OnToggleChanged,
+            reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::Enable)));
+        sautils->AddClickableItem(tab, "Sync Time", g_syncClock ? 1 : 0,
+            0, 1, kOnOff, OnToggleChanged,
+            reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::SyncClock)));
+        sautils->AddClickableItem(tab, "Sync Weather", g_syncWeather ? 1 : 0,
+            0, 1, kOnOff, OnToggleChanged,
+            reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::SyncWeather)));
+        logger->Info("SA Utils settings tab registered.");
+    } else {
+        logger->Error("SA Utils interface unavailable; in-game toggles were not registered.");
     }
+
+    if (g_syncWeather && g_enabled) {
+        // Online weather has priority; cached weather is fallback only.
+        const bool onlineWeatherLoaded = SyncWeather();
+        if (!onlineWeatherLoaded) QueueCachedWeather();
+    }
+
     HOOK(ClockUpdate, g_game + kClockUpdateRva);
-    SyncClock();
-    logger->Info("Loaded: clock sync and cached/online weather enabled. Weather coordinates come from the mod INI; GPS permission is not required."); 
+    if (g_enabled && g_syncClock) SyncClock();
+    logger->Info("Loaded. Toggle controls are available in Settings > RealTime World.");
 #else
     logger->Error("This build only supports the verified ARM64 game binary.");
 #endif
