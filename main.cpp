@@ -243,6 +243,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         // Re-enabling weather applies the last cached value immediately.
         // A fresh online request is made on the next game launch.
         QueueCachedWeather();
+        StartWeatherRefreshWorker();
     }
 
     if (g_enabled && g_syncClock) SyncClock();
