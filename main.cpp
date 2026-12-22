@@ -136,46 +136,19 @@ short ToGtaWeather(int code) {
 }
 
 bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
-    JNIEnv* env = aml ? aml->GetJNIEnvironment() : nullptr;
-    if (!env) return false;
-
-    jclass calendarCls = env->FindClass("java/util/Calendar");
-    if (!calendarCls || env->ExceptionCheck()) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
+    // Use the device's local timezone through the C runtime. This avoids JNI
+    // calls on the game thread and gives a cheap clock read on every game tick.
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    if (now == static_cast<std::time_t>(-1) || !localtime_r(&now, &local))
         return false;
-    }
-
-    jmethodID getInstance = env->GetStaticMethodID(
-        calendarCls, "getInstance", "()Ljava/util/Calendar;");
-    jmethodID getValue = env->GetMethodID(calendarCls, "get", "(I)I");
-    if (!getInstance || !getValue || env->ExceptionCheck()) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        env->DeleteLocalRef(calendarCls);
+    if (local.tm_hour < 0 || local.tm_hour > 23 ||
+        local.tm_min < 0 || local.tm_min > 59 ||
+        local.tm_mday < 1 || local.tm_mday > 31)
         return false;
-    }
-
-    jobject calendar = env->CallStaticObjectMethod(calendarCls, getInstance);
-    if (env->ExceptionCheck() || !calendar) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        env->DeleteLocalRef(calendarCls);
-        return false;
-    }
-
-    // java.util.Calendar fields: DAY_OF_MONTH=5, HOUR_OF_DAY=11, MINUTE=12.
-    jint h = env->CallIntMethod(calendar, getValue, 11);
-    jint m = env->CallIntMethod(calendar, getValue, 12);
-    jint d = env->CallIntMethod(calendar, getValue, 5);
-    bool failed = env->ExceptionCheck();
-    if (failed) env->ExceptionClear();
-
-    env->DeleteLocalRef(calendar);
-    env->DeleteLocalRef(calendarCls);
-    if (failed || h < 0 || h > 23 || m < 0 || m > 59 || d < 1 || d > 31)
-        return false;
-
-    hour = static_cast<uint8_t>(h);
-    minute = static_cast<uint8_t>(m);
-    day = static_cast<uint8_t>(d);
+    hour = static_cast<uint8_t>(local.tm_hour);
+    minute = static_cast<uint8_t>(local.tm_min);
+    day = static_cast<uint8_t>(local.tm_mday);
     return true;
 }
 
@@ -226,13 +199,13 @@ void SyncWeather() {
 DECL_HOOKv(ClockUpdate) {
     ClockUpdate();
 #if defined(AML64)
-    if (!g_enabled) return;
-    const auto now = std::chrono::steady_clock::now();
-    if (g_syncClock && (g_lastClockSync.time_since_epoch().count() == 0 ||
-        now - g_lastClockSync >= std::chrono::seconds(2))) {
-        g_lastClockSync = now;
-        SyncClock();
-    }
+    if (!g_enabled || !g_syncClock || !g_game) return;
+
+    // Keep GTA's accelerated internal clock from advancing between periodic
+    // corrections. Re-apply the real local hour/minute after the game's update
+    // on every clock tick, so it only changes when the real minute changes.
+    SyncClock();
+
     if (g_syncWeather) {
         const int code = g_pendingWeather.exchange(-1);
         if (code >= 0) {
