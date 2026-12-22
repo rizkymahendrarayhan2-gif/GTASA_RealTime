@@ -106,27 +106,30 @@ void SyncClock() {
 #endif
 }
 
-void SyncWeather() {
-    if (!g_enabled || !g_syncWeather) return;
+bool SyncWeather() {
+    if (!g_enabled || !g_syncWeather) return false;
 #if defined(AML64)
     double lat = 0.0, lon = 0.0;
     if (!GetConfiguredCoordinates(lat, lon)) {
         logger->Error("Invalid weather coordinates. Set Latitude and Longitude in the RealTime World INI.");
-        return;
+        return false;
     }
     char url[512], response[4096]{};
     std::snprintf(url, sizeof(url),
         "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code",
         lat, lon);
     if (!aml->DownloadFileToData(url, response, sizeof(response))) {
-        logger->Info("Weather download failed; check internet and AML download settings.");
-        return;
+        logger->Info("Online weather unavailable; cached weather will be used if available.");
+        return false;
     }
     int code = ReadWeatherCode(response);
-    if (code < 0) { logger->Info("Weather JSON parse failed."); return; }
+    if (code < 0) { logger->Info("Online weather response could not be parsed; cached weather will be used if available."); return false; }
     g_pendingWeather.store(code);
+    logger->Info("Online weather received from Open-Meteo (code %d).", code);
+    return true;
 #else
     logger->Info("ARM32 weather sync skipped: function RVA is not verified.");
+    return false;
 #endif
 }
 
@@ -166,12 +169,16 @@ ON_MOD_LOAD() {
 
 #if defined(AML64)
     if (g_syncWeather) {
-        int32_t cached = -1;
-        if (aml->MLSGetInt("cached_weather_code", &cached) && cached >= 0) {
-            g_pendingWeather.store(cached);
-            logger->Info("Cached offline weather loaded.");
+        // Online weather always has priority. Queue cached weather only if
+        // the live request fails, so stale data cannot overwrite fresh data.
+        const bool onlineWeatherLoaded = SyncWeather();
+        if (!onlineWeatherLoaded) {
+            int32_t cached = -1;
+            if (aml->MLSGetInt("cached_weather_code", &cached) && cached >= 0) {
+                g_pendingWeather.store(cached);
+                logger->Info("Online weather unavailable; cached offline weather queued as fallback.");
+            }
         }
-        SyncWeather();
     }
     HOOK(ClockUpdate, g_game + kClockUpdateRva);
     SyncClock();
