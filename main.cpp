@@ -29,91 +29,16 @@ constexpr uintptr_t kClockUpdateRva = 0x04c20a4;
 #endif
 }
 
-bool HasLocationPermission(JNIEnv* env, jobject context) {
-    if (!env || !context) return false;
-    jclass cls = env->GetObjectClass(context);
-    if (!cls) return false;
-    jmethodID check = env->GetMethodID(cls, "checkSelfPermission", "(Ljava/lang/String;)I");
-    if (!check) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        env->DeleteLocalRef(cls);
-        return false;
-    }
-    const char* permissions[] = {
-        "android.permission.ACCESS_FINE_LOCATION",
-        "android.permission.ACCESS_COARSE_LOCATION"
-    };
-    bool granted = false;
-    for (const char* permission : permissions) {
-        jstring name = env->NewStringUTF(permission);
-        jint result = env->CallIntMethod(context, check, name);
-        env->DeleteLocalRef(name);
-        if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
-        if (result == 0) { granted = true; break; }
-    }
-    env->DeleteLocalRef(cls);
-    return granted;
-}
-
-bool GetLastKnownCoordinates(double& lat, double& lon) {
-    JNIEnv* env = aml ? aml->GetJNIEnvironment() : nullptr;
-    jobject context = aml ? aml->GetAppContextObject() : nullptr;
-    if (!env || !context || !HasLocationPermission(env, context)) return false;
-
-    jclass contextCls = env->GetObjectClass(context);
-    jmethodID getService = env->GetMethodID(
-        contextCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
-    if (!getService) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        env->DeleteLocalRef(contextCls);
-        return false;
-    }
-    jstring service = env->NewStringUTF("location");
-    jobject manager = env->CallObjectMethod(context, getService, service);
-    env->DeleteLocalRef(service);
-    env->DeleteLocalRef(contextCls);
-    if (env->ExceptionCheck()) { env->ExceptionClear(); return false; }
-    if (!manager) return false;
-
-    jclass managerCls = env->GetObjectClass(manager);
-    jmethodID lastKnown = env->GetMethodID(
-        managerCls, "getLastKnownLocation",
-        "(Ljava/lang/String;)Landroid/location/Location;");
-    if (!lastKnown) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        env->DeleteLocalRef(managerCls);
-        env->DeleteLocalRef(manager);
-        return false;
-    }
-    const char* providers[] = {"gps", "network", "passive"};
-    jobject location = nullptr;
-    for (const char* provider : providers) {
-        jstring name = env->NewStringUTF(provider);
-        location = env->CallObjectMethod(manager, lastKnown, name);
-        env->DeleteLocalRef(name);
-        if (env->ExceptionCheck()) { env->ExceptionClear(); location = nullptr; }
-        if (location) break;
-    }
-    env->DeleteLocalRef(managerCls);
-    env->DeleteLocalRef(manager);
-    if (!location) return false;
-
-    jclass locCls = env->GetObjectClass(location);
-    jmethodID getLat = env->GetMethodID(locCls, "getLatitude", "()D");
-    jmethodID getLon = env->GetMethodID(locCls, "getLongitude", "()D");
-    if (!getLat || !getLon) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        env->DeleteLocalRef(locCls);
-        env->DeleteLocalRef(location);
-        return false;
-    }
-    lat = env->CallDoubleMethod(location, getLat);
-    lon = env->CallDoubleMethod(location, getLon);
-    bool failed = env->ExceptionCheck();
-    if (failed) env->ExceptionClear();
-    env->DeleteLocalRef(locCls);
-    env->DeleteLocalRef(location);
-    return !failed && lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0;
+bool GetConfiguredCoordinates(double& lat, double& lon) {
+    // GPS permission is deliberately not required. An AML .so cannot add
+    // permissions to the host APK manifest, so coordinates come from the mod INI.
+    // Default: approximate Bekasi city center; editable by the user.
+    if (!cfg) return false;
+    lat = static_cast<double>(cfg->GetFloat("Latitude", -6.2383f, kSettings));
+    lon = static_cast<double>(cfg->GetFloat("Longitude", 106.9756f, kSettings));
+    return lat >= -90.0 && lat <= 90.0 &&
+           lon >= -180.0 && lon <= 180.0 &&
+           !(lat == 0.0 && lon == 0.0);
 }
 
 int ReadWeatherCode(const char* json) {
@@ -185,8 +110,8 @@ void SyncWeather() {
     if (!g_enabled || !g_syncWeather) return;
 #if defined(AML64)
     double lat = 0.0, lon = 0.0;
-    if (!GetLastKnownCoordinates(lat, lon)) {
-        logger->Info("No permitted last-known location; weather sync skipped.");
+    if (!GetConfiguredCoordinates(lat, lon)) {
+        logger->Error("Invalid weather coordinates. Set Latitude and Longitude in the RealTime World INI.");
         return;
     }
     char url[512], response[4096]{};
@@ -250,7 +175,7 @@ ON_MOD_LOAD() {
     }
     HOOK(ClockUpdate, g_game + kClockUpdateRva);
     SyncClock();
-    logger->Info("Loaded: game-loop clock sync and cached/online weather enabled."); 
+    logger->Info("Loaded: clock sync and cached/online weather enabled. Weather coordinates come from the mod INI; GPS permission is not required."); 
 #else
     logger->Error("This build only supports the verified ARM64 game binary.");
 #endif
