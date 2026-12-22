@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <atomic>
 #include <chrono>
+#include <thread>
 
 MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.1, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
@@ -21,8 +22,10 @@ END_DEPLIST()
 namespace {
 constexpr const char* kSettings = "Settings";
 uintptr_t g_game = 0;
-bool g_enabled = true, g_syncClock = true, g_syncWeather = true;
+std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
 std::atomic<int> g_pendingWeather{-1};
+std::atomic<int> g_lastWeatherCode{-1};
+std::atomic<bool> g_weatherWorkerStarted{false};
 int g_lastClockKey = -1;
 ISAUtils* sautils = nullptr;
 
@@ -124,8 +127,7 @@ void SyncClock() {
 #endif
 }
 
-bool SyncWeather() {
-    if (!g_enabled || !g_syncWeather) return false;
+bool FetchWeatherCode(int& code) {
 #if defined(AML64)
     double lat = 0.0, lon = 0.0;
     if (!GetConfiguredCoordinates(lat, lon)) {
@@ -136,21 +138,47 @@ bool SyncWeather() {
     std::snprintf(url, sizeof(url),
         "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code",
         lat, lon);
+    // Network I/O runs only on the dedicated worker, never in the game hook.
     if (!aml->DownloadFileToData(url, response, sizeof(response))) {
-        logger->Info("Online weather unavailable; cached weather will be used if available.");
+        logger->Info("Weather refresh failed; keeping the last cached weather.");
         return false;
     }
-    int code = ReadWeatherCode(response);
-    if (code < 0) { logger->Info("Online weather response could not be parsed; cached weather will be used if available."); return false; }
-    g_pendingWeather.store(code);
-    logger->Info("Online weather received from Open-Meteo (code %d).", code);
+    code = ReadWeatherCode(response);
+    if (code < 0) {
+        logger->Info("Weather response could not be parsed; keeping the last cached weather.");
+        return false;
+    }
     return true;
 #else
-    logger->Info("ARM32 weather sync skipped: function RVA is not verified.");
     return false;
 #endif
 }
 
+void WeatherRefreshWorker() {
+    constexpr auto kRefreshInterval = std::chrono::minutes(15);
+    logger->Info("Weather auto-refresh worker started (15-minute interval).");
+    for (;;) {
+        if (g_enabled.load() && g_syncWeather.load()) {
+            int code = -1;
+            if (FetchWeatherCode(code)) {
+                const int previous = g_lastWeatherCode.exchange(code);
+                if (previous != code) {
+                    g_pendingWeather.store(code);
+                    logger->Info("Real-world weather changed; new GTA weather queued (code %d).", code);
+                } else {
+                    logger->Info("Weather unchanged; no in-game update needed.");
+                }
+            }
+        }
+        std::this_thread::sleep_for(kRefreshInterval);
+    }
+}
+
+void StartWeatherRefreshWorker() {
+    bool expected = false;
+    if (!g_weatherWorkerStarted.compare_exchange_strong(expected, true)) return;
+    std::thread(WeatherRefreshWorker).detach();
+}
 DECL_HOOKv(ClockUpdate) {
 #if defined(AML64)
     // Do not run the game's accelerated clock update while real-time sync is
@@ -179,6 +207,7 @@ void QueueCachedWeather() {
     if (!aml || !g_enabled || !g_syncWeather) return;
     int32_t cached = -1;
     if (aml->MLSGetInt("cached_weather_code", &cached) && cached >= 0) {
+        g_lastWeatherCode.store(cached);
         g_pendingWeather.store(cached);
         logger->Info("Cached weather queued.");
     }
@@ -259,9 +288,9 @@ extern "C" void OnAllModsLoaded() {
     }
 
     if (g_syncWeather && g_enabled) {
-        // Online weather has priority; cached weather is fallback only.
-        const bool onlineWeatherLoaded = SyncWeather();
-        if (!onlineWeatherLoaded) QueueCachedWeather();
+        // Apply cached weather immediately as fallback while the worker fetches online data.
+        QueueCachedWeather();
+        StartWeatherRefreshWorker();
     }
 
     HOOK(ClockUpdate, g_game + kClockUpdateRva);
