@@ -162,7 +162,7 @@ void WeatherRefreshWorker() {
             int code = -1;
             if (FetchWeatherCode(code)) {
                 const int previous = g_lastWeatherCode.exchange(code);
-                if (previous != code) {
+                if (previous < 0 || ToGtaWeather(previous) != ToGtaWeather(code)) {
                     g_pendingWeather.store(code);
                     logger->Info("Real-world weather changed; new GTA weather queued (code %d).", code);
                 } else {
