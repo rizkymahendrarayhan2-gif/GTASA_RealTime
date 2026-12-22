@@ -17,7 +17,7 @@ constexpr const char* kSettings = "Settings";
 uintptr_t g_game = 0;
 bool g_enabled = true, g_syncClock = true, g_syncWeather = true;
 std::atomic<int> g_pendingWeather{-1};
-std::chrono::steady_clock::time_point g_lastClockSync{};
+int g_lastClockKey = -1;
 
 
 #if defined(AML64)
@@ -162,9 +162,18 @@ void SyncClock() {
         return;
     }
 
+    // CClock::Update is suppressed while real-time sync is enabled, so GTA
+    // cannot advance its accelerated internal clock between corrections.
+    // Only write the clock when the device's real minute actually changes.
+    const int clockKey = static_cast<int>(day) * 1440
+                       + static_cast<int>(hour) * 60
+                       + static_cast<int>(minute);
+    if (clockKey == g_lastClockKey) return;
+
     using Fn = void (*)(uint8_t, uint8_t, uint8_t);
     auto setClock = reinterpret_cast<Fn>(g_game + kSetGameClockRva);
     setClock(hour, minute, day);
+    g_lastClockKey = clockKey;
     logger->Info("Clock synchronized from Android local time: %02u:%02u (day %u).",
                  hour, minute, day);
 #else
@@ -197,16 +206,17 @@ void SyncWeather() {
 }
 
 DECL_HOOKv(ClockUpdate) {
-    ClockUpdate();
 #if defined(AML64)
-    if (!g_enabled || !g_syncClock || !g_game) return;
+    // Do not run the game's accelerated clock update while real-time sync is
+    // active. The original update lets GTA advance independently and causes
+    // the visible real-time/game-time minute flicker.
+    if (!g_enabled || !g_syncClock || !g_game) {
+        ClockUpdate();
+    } else {
+        SyncClock();
+    }
 
-    // Keep GTA's accelerated internal clock from advancing between periodic
-    // corrections. Re-apply the real local hour/minute after the game's update
-    // on every clock tick, so it only changes when the real minute changes.
-    SyncClock();
-
-    if (g_syncWeather) {
+    if (g_enabled && g_syncWeather) {
         const int code = g_pendingWeather.exchange(-1);
         if (code >= 0) {
             using Fn = void (*)(short);
