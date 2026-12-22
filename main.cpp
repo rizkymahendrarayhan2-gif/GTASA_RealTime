@@ -244,7 +244,7 @@ extern "C" void OnAllModsLoaded() {
     sautils = reinterpret_cast<ISAUtils*>(GetInterface("SAUtils"));
     if (sautils) {
         const eTypeOfSettings tab = sautils->AddSettingsTab("RealTime World");
-        sautils->AddClickableItem(tab, "Enable", g_enabled ? 1 : 0,
+        sautils->AddClickableItem(tab, "Plugin Enabled", g_enabled ? 1 : 0,
             0, 1, kOnOff, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::Enable)));
         sautils->AddClickableItem(tab, "Sync Time", g_syncClock ? 1 : 0,
