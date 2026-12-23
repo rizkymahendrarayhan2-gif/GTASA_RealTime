@@ -201,7 +201,7 @@ short ToGtaWeather(int code, double precipitation, double cloudCover,
     if (code == 45 || code == 48) return 19;
     if (code >= 95 && code <= 99) return 18;
     if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82))
-        return (precipitation >= 4.0 || windSpeed >= 45.0) ? 18 : 13;
+        return 13; // Heavy rain or wind alone is not evidence of thunder.
     if (code >= 71 && code <= 77) return 8;
     if (code == 0 && cloudCover < 20.0 && precipitation < 0.1) return 5;
     if (cloudCover >= 75.0 || precipitation >= 0.1 || windSpeed >= 35.0)
