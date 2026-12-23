@@ -61,3 +61,9 @@ Build revision: add persistent SA Utils in-game toggles for Enable, Sync Time, a
 
 
 Build revision: adds Device (public-IP approximate geolocation) and Location Preset sync modes, a 10-slot active preset selector, and preset timezone offset from Open-Meteo. Requires runtime validation on device.
+
+
+## Additional reliability features
+- INI validation repairs an unknown SyncMode to DEVICE and an invalid ActivePreset to slot 1. Empty or invalid preset coordinates are reported in the AML log and are not used for location-based synchronization.
+- Startup diagnostics report the active mode, preset, enabled synchronization systems, and active preset coordinate validity.
+- Weather cache entries now include the last successful application timestamp. Cache loading validates the weather-code range and reports cache age; entries older than seven days remain fallback-only and are clearly reported in logs.
