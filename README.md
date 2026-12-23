@@ -16,20 +16,32 @@ The settings tab provides:
 - Sync Mode: Device or Location Preset.
 - Active Location Preset: one of 10 slots.
 - Plugin Enabled, Sync Time, and Sync Weather.
+- Preset names, coordinates, SyncMode, and ActivePreset are read from and persisted to the plugin INI.
 
 Device mode uses Android local time and estimates the weather location from the public IP address using ipapi.co. This is a permission-free approximation; mobile carrier routing, VPNs, and proxies can report a different city or region than the phone's actual position. It is not GPS.
 
-Location Preset mode uses the selected preset's coordinates for weather and Open-Meteo's returned UTC offset for local clock time. Configure coordinates in the mod INI:
+Location Preset mode uses the selected preset's coordinates for weather and Open-Meteo's returned UTC offset for local clock time. Configure the plugin INI like this (the remaining preset sections follow the same pattern):
 ```ini
+[Settings]
+SyncMode = DEVICE
+ActivePreset = 1
+
 [Preset1]
+Name = Jakarta
 Latitude = -6.20880
 Longitude = 106.84560
 
 [Preset2]
+Name = Tokyo
 Latitude = 35.67620
 Longitude = 139.65030
+
+[Preset3]
+Name = Preset 3
+Latitude = 0
+Longitude = 0
 ```
-Preset names shown in SA Utils are currently fixed to Jakarta, Tokyo, and Preset 3 through Preset 10. Coordinates for empty slots must be supplied before selecting them. The first two defaults are Jakarta and Tokyo.
+Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset10` section supports a custom `Name`, `Latitude`, and `Longitude`. Preset names appear in the SA Utils selector. Coordinates must be valid and not both zero before selecting a preset. The first two defaults are Jakarta and Tokyo.
 
 ## Compatibility and limitations
 - ARM64 only (`arm64-v8a`), targeting the supplied GTA:SA Android 2.10 ARM64 binary.
