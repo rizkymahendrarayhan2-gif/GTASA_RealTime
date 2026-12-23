@@ -44,7 +44,7 @@ Name = Preset 3
 Latitude = 0
 Longitude = 0
 ```
-Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset10` section supports a custom `Name`, `Latitude`, and `Longitude`. Preset names appear in the SA Utils selector. Coordinates must be valid and not both zero before selecting a preset. Default preset labels are `Preset 1` through `Preset 10`. For backward-compatible initial coordinates, Preset 1 starts at Jakarta and Preset 2 starts at Tokyo; change their coordinates in the INI if those are not your locations.
+Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset10` section supports a custom `Name`, `Latitude`, and `Longitude`. Preset names appear in the SA Utils selector. Coordinates must be valid and not both zero before selecting a preset. The first two default presets are example locations named `Jakarta` and `Tokyo`; the remaining presets are named `Preset 3` through `Preset 10`. These are editable examples, not automatic location detection.
 
 ## Compatibility and limitations
 - ARM64 only (`arm64-v8a`), targeting the GTA:SA Android 2.10 ARM64 build used to define the RVAs.
