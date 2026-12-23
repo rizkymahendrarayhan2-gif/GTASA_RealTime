@@ -150,6 +150,31 @@ bool GetPresetCoordinates(int preset, double& lat, double& lon) {
 
 // Device mode uses public-IP geolocation as a permission-free fallback.
 // It is approximate and may resolve to the carrier/VPN gateway, not the phone's GPS.
+bool RestorePresetTimezone(int preset) {
+    if (!aml || preset < 1 || preset > 10) return false;
+    char offsetKey[64], timestampKey[64];
+    std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
+    std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
+    int32_t offset = 0, timestamp = 0;
+    if (!aml->MLSGetInt(offsetKey, &offset) ||
+        !aml->MLSGetInt(timestampKey, &timestamp) ||
+        offset < -43200 || offset > 50400 || timestamp <= 0) {
+        g_presetTimezoneReady.store(false);
+        return false;
+    }
+    const std::time_t now = std::time(nullptr);
+    if (now < timestamp || static_cast<long long>(now) - timestamp > 7LL * 86400LL) {
+        g_presetTimezoneReady.store(false);
+        logger->Info("Preset %d timezone cache is missing or older than 7 days.", preset);
+        return false;
+    }
+    g_presetUtcOffset.store(offset);
+    g_presetTimezoneReady.store(true);
+    logger->Info("Preset %d timezone restored from cache (UTC offset %d seconds).",
+                 preset, offset);
+    return true;
+}
+
 bool GetDeviceCoordinates(double& lat, double& lon) {
     char response[4096]{};
     if (!aml->DownloadFileToData("https://ipapi.co/json/", response, sizeof(response)))
@@ -505,6 +530,13 @@ bool FetchWeatherCode(int& code) {
             if (seconds >= -43200 && seconds <= 50400) {
                 g_presetUtcOffset.store(seconds);
                 g_presetTimezoneReady.store(true);
+                const int preset = g_activePreset.load();
+                char offsetKey[64], timestampKey[64];
+                std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
+                std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
+                aml->MLSSetInt(offsetKey, seconds);
+                aml->MLSSetInt(timestampKey, static_cast<int32_t>(std::time(nullptr)));
+                aml->MLSSaveFile();
             }
         }
     }
@@ -801,6 +833,8 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
                 }
             }
             g_presetTimezoneReady.store(false);
+            if (newValue == 1 && g_syncClock.load())
+                RestorePresetTimezone(g_activePreset.load());
             g_weatherRefreshRequested.store(true);
             break;
         }
@@ -816,6 +850,8 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
                 }
             }
             g_presetTimezoneReady.store(false);
+            if (g_syncMode.load() == 1 && g_syncClock.load())
+                RestorePresetTimezone(preset);
             g_weatherRefreshRequested.store(true);
             break;
         }
@@ -883,6 +919,8 @@ extern "C" void OnAllModsLoaded() {
         }
         g_weatherRefreshIntervalMinutes.store(refreshMinutes);
     }
+    if (g_syncMode.load() == 1 && g_syncClock.load())
+        RestorePresetTimezone(g_activePreset.load());
 
 #if defined(AML64)
     sautils = reinterpret_cast<ISAUtils*>(GetInterface("SAUtils"));
