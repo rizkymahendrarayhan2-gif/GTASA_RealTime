@@ -834,15 +834,19 @@ DECL_HOOKv(ClockUpdate) {
             const short mappedWeather = ToGtaWeather(
                 code, g_weatherPrecipitationTenths.load() / 10.0,
                 g_weatherCloudCover.load(), g_weatherWindSpeed.load());
-            reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(mappedWeather);
-            g_lastGtaWeather.store(mappedWeather);
-            g_weatherTransitionTarget.store(-1);
-            g_weatherTransitionNext.store(-1);
-            aml->MLSSetInt("cached_weather_code", code);
-            aml->MLSSetInt("cached_weather_timestamp",
-                static_cast<int32_t>(std::time(nullptr)));
-            aml->MLSSaveFile();
-            RTWInfo("Weather applied immediately from initial/offline cache (WMO %d).", code);
+            if (mappedWeather >= 0) {
+                reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(mappedWeather);
+                g_lastGtaWeather.store(mappedWeather);
+                g_weatherTransitionTarget.store(-1);
+                g_weatherTransitionNext.store(-1);
+                aml->MLSSetInt("cached_weather_code", code);
+                aml->MLSSetInt("cached_weather_timestamp",
+                    static_cast<int32_t>(std::time(nullptr)));
+                aml->MLSSaveFile();
+                RTWInfo("Weather applied immediately from initial/offline cache (WMO %d).", code);
+            } else {
+                RTWError("Cached WMO code %d has no verified GTA weather mapping; skipped.", code);
+            }
         }
         UpdateWeatherTransition();
     }
