@@ -7,6 +7,7 @@ ARM64 AML plugin source for GTA:SA Android 2.10.
 - Adds a `RealTime World` settings tab through SA Utils, accessible from the game's Settings screen from both the main menu and pause menu.
 - Provides persistent `Enable`, `Sync Time`, and `Sync Weather` ON/OFF toggles (all default to ON).
 - Fetches current weather from Open-Meteo and maps it to GTA:SA weather.
+- Refines weather mapping using current precipitation, cloud cover, and wind speed; it updates GTA weather when the mapped in-game condition changes even if the broad WMO weather code stays the same.
 - Checks for weather changes every 15 minutes on a background worker; only changed weather is applied on the game thread, keeping network I/O out of the frame hook.
 - Stores the last successfully fetched weather code in AML persistent storage for offline fallback.
 - Does not require GTA:SA location permission: Device mode estimates location from the public IP address; Location Preset mode reads coordinates from the INI.
@@ -67,3 +68,7 @@ Build revision: adds Device (public-IP approximate geolocation) and Location Pre
 - INI validation repairs an unknown SyncMode to DEVICE and an invalid ActivePreset to slot 1. Empty or invalid preset coordinates are reported in the AML log and are not used for location-based synchronization.
 - Startup diagnostics report the active mode, preset, enabled synchronization systems, and active preset coordinate validity.
 - Weather cache entries now include the last successful application timestamp. Cache loading validates the weather-code range and reports cache age; entries older than seven days remain fallback-only and are clearly reported in logs.
+
+
+## Weather intensity mapping
+The current Open-Meteo response includes WMO weather code, precipitation, cloud cover, and 10 m wind speed. These measurements refine the plugin's existing verified GTA weather IDs: clear (5), cloudy (8), rain (13), thunderstorm (18), and fog (19). The mapping is intentionally conservative and approximate; snow is represented by the cloudy fallback because a reliable snow-specific GTA weather mapping has not been validated for this target binary. The plugin compares the mapped GTA weather state, not only the WMO code, so meaningful intensity changes can trigger an update.
