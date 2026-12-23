@@ -48,7 +48,7 @@ bool EnsureDirectoryTree(const char* path) {
     return true;
 }
 
-bool TryInitFileLogAt(const char* base, const char* label) {
+bool TryInitFileLogAt(const char* base, const char* label, bool writeEnabled) {
     if (!base || !base[0]) return false;
     char dir[512]{};
     char path[512]{};
@@ -56,6 +56,21 @@ bool TryInitFileLogAt(const char* base, const char* label) {
         std::snprintf(path, sizeof(path), "%s/realtimeworld.log", dir) >= (int)sizeof(path))
         return false;
     if (!EnsureDirectoryTree(dir)) return false;
+
+    // When logging is off, probe directory write access with a temporary
+    // marker, but do not create or append to realtimeworld.log.
+    if (!writeEnabled) {
+        char probePath[544]{};
+        if (std::snprintf(probePath, sizeof(probePath), "%s.pathcheck", path) >=
+            (int)sizeof(probePath)) return false;
+        FILE* probe = std::fopen(probePath, "w");
+        if (!probe) return false;
+        std::fclose(probe);
+        std::remove(probePath);
+        std::snprintf(g_fileLogPath, sizeof(g_fileLogPath), "%s", path);
+        return true;
+    }
+
     FILE* f = std::fopen(path, "a");
     if (!f) return false;
     std::snprintf(g_fileLogPath, sizeof(g_fileLogPath), "%s", path);
@@ -68,7 +83,7 @@ void InitFileLog(bool enabled) {
     std::lock_guard<std::mutex> lock(g_fileLogMutex);
     g_fileLogPath[0] = '\0';
     g_fileLogEnabled.store(enabled);
-    if (!enabled || !aml) return;
+    if (!aml) return;
 
     // Unprotected builds keep the game's writable data tree outside Android/.
     // Prefer it only when the game's package directory already exists; do not
@@ -87,19 +102,19 @@ void InitFileLog(bool enabled) {
     if (hasUnprotectedRoot) {
         char filesBase[544]{};
         std::snprintf(filesBase, sizeof(filesBase), "%s/files", unprotectedBase);
-        if (TryInitFileLogAt(filesBase, "Android_unprotected")) return;
+        if (TryInitFileLogAt(filesBase, "Android_unprotected", enabled)) return;
     }
 
     // Standard app-scoped Android/data location.
-    if (TryInitFileLogAt(aml->GetAndroidDataPath(), "Android/data")) return;
+    if (TryInitFileLogAt(aml->GetAndroidDataPath(), "Android/data", enabled)) return;
 
     // If the unprotected package directory exists but files/ was not present
     // or could not be used, try the package root itself as a visible fallback.
     if (hasUnprotectedRoot &&
-        TryInitFileLogAt(unprotectedBase, "Android_unprotected package root")) return;
+        TryInitFileLogAt(unprotectedBase, "Android_unprotected package root", enabled)) return;
 
     // Last-resort private app storage; this may not be visible in file managers.
-    TryInitFileLogAt(aml->GetDataPath(), "private app storage");
+    TryInitFileLogAt(aml->GetDataPath(), "private app storage", enabled);
 }
 
 void RTWWriteLog(const char* level,const char* fmt,va_list args){
@@ -1070,8 +1085,8 @@ extern "C" void OnAllModsLoaded() {
         SaveConfigString("LogPath", g_fileLogPath, kSettings);
         RTWInfo("File diagnostics initialized: %s", g_fileLogPath);
     } else if (!logEnabled) {
-        SaveConfigString("LogPath", "disabled", kSettings);
-        RTWInfo("File diagnostics disabled by [Settings] LogEnabled=0.");
+        SaveConfigString("LogPath", "unavailable", kSettings);
+        RTWInfo("File logging is disabled; no log file is created or written.");
     } else {
         SaveConfigString("LogPath", "unavailable", kSettings);
         RTWError("File diagnostics could not find a writable log directory.");
