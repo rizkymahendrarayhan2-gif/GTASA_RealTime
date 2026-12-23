@@ -26,6 +26,7 @@ std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
 std::atomic<int> g_pendingWeather{-1};
 std::atomic<int> g_lastClockLogStamp{-1};
 std::atomic<int> g_lastWeatherCode{-1};
+std::atomic<int> g_lastGtaWeather{-1};
 std::atomic<int> g_weatherPrecipitationTenths{0};
 std::atomic<int> g_weatherCloudCover{0};
 std::atomic<int> g_weatherWindSpeed{0};
@@ -254,7 +255,7 @@ bool FetchWeatherCode(int& code) {
     }
     char url[512], response[4096]{};
     std::snprintf(url, sizeof(url),
-        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,precipitation,cloud_cover,wind_speed_10m&daily=sunrise,sunset&forecast_days=1&timezone=auto",
+        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,precipitation,cloud_cover,wind_speed_10m&timezone=auto",
         lat, lon);
     // Network I/O runs only on the dedicated worker, never in the game hook.
     if (!aml->DownloadFileToData(url, response, sizeof(response))) {
@@ -306,12 +307,16 @@ void WeatherRefreshWorker() {
             if (g_enabled.load() && (needWeather || needPresetTimezone)) {
                 int code = -1;
                 if (FetchWeatherCode(code) && needWeather && g_syncWeather.load()) {
-                    const int previous = g_lastWeatherCode.exchange(code);
-                    if (previous < 0 || ToGtaWeather(previous, g_weatherPrecipitationTenths.load() / 10.0, g_weatherCloudCover.load(), g_weatherWindSpeed.load()) != ToGtaWeather(code, g_weatherPrecipitationTenths.load() / 10.0, g_weatherCloudCover.load(), g_weatherWindSpeed.load())) {
+                    g_lastWeatherCode.store(code);
+                    const short mappedWeather = ToGtaWeather(
+                        code, g_weatherPrecipitationTenths.load() / 10.0,
+                        g_weatherCloudCover.load(), g_weatherWindSpeed.load());
+                    if (g_lastGtaWeather.load() != mappedWeather) {
                         g_pendingWeather.store(code);
-                        logger->Info("Real-world weather changed; new GTA weather queued (code %d).", code);
+                        logger->Info("Weather conditions changed; GTA weather %d queued (WMO %d).",
+                                     mappedWeather, code);
                     } else {
-                        logger->Info("Weather unchanged; no in-game update needed.");
+                        logger->Info("Mapped GTA weather unchanged; no in-game update needed.");
                     }
                 }
             }
@@ -343,7 +348,11 @@ DECL_HOOKv(ClockUpdate) {
         const int code = g_pendingWeather.exchange(-1);
         if (code >= 0) {
             using Fn = void (*)(short);
-            reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(ToGtaWeather(code));
+            const short mappedWeather = ToGtaWeather(
+                code, g_weatherPrecipitationTenths.load() / 10.0,
+                g_weatherCloudCover.load(), g_weatherWindSpeed.load());
+            reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(mappedWeather);
+            g_lastGtaWeather.store(mappedWeather);
             aml->MLSSetInt("cached_weather_code", code);
             aml->MLSSetInt("cached_weather_timestamp",
                 static_cast<int32_t>(std::time(nullptr)));
