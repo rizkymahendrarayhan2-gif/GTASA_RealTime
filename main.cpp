@@ -26,20 +26,75 @@ END_DEPLIST()
 namespace {
 std::mutex g_fileLogMutex;
 char g_fileLogPath[512] = {};
-void InitFileLog() {
-    if (!aml) return;
-    const char* base = aml->GetAndroidDataPath();
-    if (!base || !base[0]) base = aml->GetDataPath();
-    if (!base || !base[0]) return;
-    char dir[448]; std::snprintf(dir,sizeof(dir),"%s/RealTimeWorld",base);
-    mkdir(dir,0700);
-    std::snprintf(g_fileLogPath,sizeof(g_fileLogPath),"%s/realtimeworld.log",dir);
-    FILE* f=std::fopen(g_fileLogPath,"a");
-    if(f){std::fprintf(f,"\n--- RealTime World session started ---\n");std::fclose(f);}
+std::atomic<bool> g_fileLogEnabled{true};
+
+bool EnsureDirectoryTree(const char* path) {
+    if (!path || !path[0]) return false;
+    char work[512]{};
+    std::snprintf(work, sizeof(work), "%s", path);
+    for (char* p = work + 1; *p; ++p) {
+        if (*p != '/') continue;
+        *p = '\\0';
+        if (mkdir(work, 0700) != 0) {
+            struct stat st{};
+            if (stat(work, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+        }
+        *p = '/';
+    }
+    if (mkdir(work, 0700) != 0) {
+        struct stat st{};
+        if (stat(work, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    }
+    return true;
 }
+
+bool TryInitFileLogAt(const char* base, const char* label) {
+    if (!base || !base[0]) return false;
+    char dir[512]{};
+    char path[512]{};
+    if (std::snprintf(dir, sizeof(dir), "%s/RealTimeWorld", base) >= (int)sizeof(dir) ||
+        std::snprintf(path, sizeof(path), "%s/realtimeworld.log", dir) >= (int)sizeof(path))
+        return false;
+    if (!EnsureDirectoryTree(dir)) return false;
+    FILE* f = std::fopen(path, "a");
+    if (!f) return false;
+    std::snprintf(g_fileLogPath, sizeof(g_fileLogPath), "%s", path);
+    std::fprintf(f, "\\n--- RealTime World session started (%s) ---\\n", label);
+    std::fclose(f);
+    return true;
+}
+
+void InitFileLog(bool enabled) {
+    std::lock_guard<std::mutex> lock(g_fileLogMutex);
+    g_fileLogPath[0] = '\\0';
+    g_fileLogEnabled.store(enabled);
+    if (!enabled) return;
+    if (!aml) return;
+
+    // Standard Android app-scoped files directory. This may be inaccessible
+    // to file managers, but the app itself can normally write here.
+    if (TryInitFileLogAt(aml->GetAndroidDataPath(), "Android/data")) return;
+
+    // Unprotected GTA APKs relocate their game data outside Android/data.
+    // AML's internal path supplies the shared-storage root (/storage/emulated/0).
+    const char* internal = aml->GetInternalPath();
+    if (internal && internal[0]) {
+        char base[512]{};
+        const size_t n = std::strlen(internal);
+        std::snprintf(base, sizeof(base), "%s%sAndroid_unprotected/data/com.rockstargames.gtasa/files",
+                      internal, (n && internal[n - 1] == '/') ? "" : "/");
+        if (TryInitFileLogAt(base, "Android_unprotected")) return;
+    }
+
+    // Last-resort private app storage; this is writable even when shared
+    // storage paths are unavailable, but may not be visible in file managers.
+    TryInitFileLogAt(aml->GetDataPath(), "private app storage");
+}
+
 void RTWWriteLog(const char* level,const char* fmt,va_list args){
     char msg[1024]{}; std::vsnprintf(msg,sizeof(msg),fmt,args);
     if(logger){if(std::strcmp(level,"ERROR")==0)logger->Error("%s",msg);else logger->Info("%s",msg);}
+    if (!g_fileLogEnabled.load()) return;
     std::lock_guard<std::mutex> lock(g_fileLogMutex);
     if(!g_fileLogPath[0])return;
     struct stat logStat{};
@@ -50,7 +105,7 @@ void RTWWriteLog(const char* level,const char* fmt,va_list args){
     FILE* f=std::fopen(g_fileLogPath,"a"); if(!f)return;
     std::time_t now=std::time(nullptr);std::tm tmv{};char stamp[32]="time-unavailable";
     if(now!=(std::time_t)-1&&localtime_r(&now,&tmv))std::strftime(stamp,sizeof(stamp),"%Y-%m-%d %H:%M:%S",&tmv);
-    std::fprintf(f,"[%s] [%s] %s\n",stamp,level,msg);std::fclose(f);
+    std::fprintf(f,"[%s] [%s] %s\\n",stamp,level,msg);std::fclose(f);
 }
 void RTWInfo(const char* fmt,...){va_list a;va_start(a,fmt);RTWWriteLog("INFO",fmt,a);va_end(a);}
 void RTWError(const char* fmt,...){va_list a;va_start(a,fmt);RTWWriteLog("ERROR",fmt,a);va_end(a);}
@@ -991,9 +1046,18 @@ ON_MOD_LOAD() {
 
 extern "C" void OnAllModsLoaded() {
     logger->SetTag("RealTime World");
-    InitFileLog();
-    RTWInfo("File diagnostics initialized: %s",g_fileLogPath[0]?g_fileLogPath:"unavailable");
     if (!aml) { RTWError("AML interface unavailable."); return; }
+
+    // Read this before initializing the file logger so LogEnabled=0 prevents
+    // creation and writing of the external diagnostic file from this startup.
+    const bool logEnabled = cfg ? cfg->GetBool("LogEnabled", true, kSettings) : true;
+    InitFileLog(logEnabled);
+    if (logEnabled) {
+        RTWInfo("File diagnostics initialized: %s",
+                g_fileLogPath[0] ? g_fileLogPath : "unavailable");
+    } else {
+        RTWInfo("File diagnostics disabled by [Settings] LogEnabled=0.");
+    }
 
     g_game = aml->GetLib("libGTASA.so");
     if (!g_game) { RTWError("libGTASA.so not found."); return; }
