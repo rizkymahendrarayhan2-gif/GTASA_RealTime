@@ -9,19 +9,27 @@ ARM64 AML plugin source for GTA:SA Android 2.10.
 - Fetches current weather from Open-Meteo and maps it to GTA:SA weather.
 - Checks for weather changes every 15 minutes on a background worker; only changed weather is applied on the game thread, keeping network I/O out of the frame hook.
 - Stores the last successfully fetched weather code in AML persistent storage for offline fallback.
-- Does not require GTA:SA location permission: weather coordinates are read from the mod INI.
+- Does not require GTA:SA location permission: Device mode estimates location from the public IP address; Location Preset mode reads coordinates from the INI.
 
-## Weather coordinates
-The `Settings` section accepts:
+## Sync modes and location presets
+The settings tab provides:
+- Sync Mode: Device or Location Preset.
+- Active Location Preset: one of 10 slots.
+- Plugin Enabled, Sync Time, and Sync Weather.
+
+Device mode uses Android local time and estimates the weather location from the public IP address using ipapi.co. This is a permission-free approximation; mobile carrier routing, VPNs, and proxies can report a different city or region than the phone's actual position. It is not GPS.
+
+Location Preset mode uses the selected preset's coordinates for weather and Open-Meteo's returned UTC offset for local clock time. Configure coordinates in the mod INI:
 ```ini
-[Settings]
-Enabled = true
-SyncClock = true
-SyncWeather = true
-Latitude = -6.2383
-Longitude = 106.9756
+[Preset1]
+Latitude = -6.20880
+Longitude = 106.84560
+
+[Preset2]
+Latitude = 35.67620
+Longitude = 139.65030
 ```
-The default coordinates are an approximate Bekasi city-center location. Change them to the desired location. The plugin no longer attempts to read GPS or request Android location permission.
+Preset names shown in SA Utils are currently fixed to Jakarta, Tokyo, and Preset 3 through Preset 10. Coordinates for empty slots must be supplied before selecting them. The first two defaults are Jakarta and Tokyo.
 
 ## Compatibility and limitations
 - ARM64 only (`arm64-v8a`), targeting the supplied GTA:SA Android 2.10 ARM64 binary.
@@ -38,3 +46,6 @@ Build with Android NDK r27c and the AML SDK headers using the included GitHub Ac
 Build revision: online weather is prioritized; cached weather is fallback only.
 
 Build revision: add persistent SA Utils in-game toggles for Enable, Sync Time, and Sync Weather.
+
+
+Build revision: adds Device (public-IP approximate geolocation) and Location Preset sync modes, a 10-slot active preset selector, and preset timezone offset from Open-Meteo. Requires runtime validation on device.
