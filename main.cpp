@@ -33,7 +33,6 @@ std::atomic<int> g_activePreset{1};
 std::atomic<int> g_presetUtcOffset{0};
 std::atomic<bool> g_presetTimezoneReady{false};
 ISAUtils* sautils = nullptr;
-const char* g_presetNames[10] = {};
 
 enum class ToggleSetting : intptr_t {
     Enable = 0,
@@ -43,10 +42,20 @@ enum class ToggleSetting : intptr_t {
     ActivePreset = 4
 };
 
+// SA Utils keeps the switchesArray pointer for later menu rendering.
+// These option arrays and their strings must therefore have static lifetime.
 const char* kOnOff[] = {
     "FEM_OFF",
-    "FEM_ON"
+    "FEM_ON",
+    nullptr
 };
+const char* kSyncModes[] = {
+    "Device",
+    "Location Preset",
+    nullptr
+};
+char g_presetNameStorage[10][64] = {};
+const char* g_presetNames[10] = {};
 
 
 #if defined(AML64)
@@ -385,11 +394,10 @@ extern "C" void OnAllModsLoaded() {
         sautils->AddClickableItem(tab, "Sync Weather", g_syncWeather ? 1 : 0,
             0, 1, kOnOff, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::SyncWeather)));
-        const char* syncModes[] = {"Device", "Location Preset"};
         sautils->AddClickableItem(tab, "Sync Mode", g_syncMode.load(),
-            0, 1, syncModes, OnToggleChanged,
+            0, 1, kSyncModes, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::SyncMode)));
-        const char* defaultPresetNames[] = {
+        const char* defaultPresetNames[10] = {
             "Jakarta", "Tokyo", "Preset 3", "Preset 4", "Preset 5",
             "Preset 6", "Preset 7", "Preset 8", "Preset 9", "Preset 10"
         };
@@ -399,9 +407,16 @@ extern "C" void OnAllModsLoaded() {
             const char* configured = cfg
                 ? cfg->GetString("Name", defaultPresetNames[i], section)
                 : defaultPresetNames[i];
-            g_presetNames[i] = (configured && configured[0]) ? configured : defaultPresetNames[i];
+            const char* safeName = (configured && configured[0])
+                ? configured : defaultPresetNames[i];
+            std::snprintf(g_presetNameStorage[i], sizeof(g_presetNameStorage[i]),
+                          "%s", safeName);
+            g_presetNames[i] = g_presetNameStorage[i];
         }
-        sautils->AddClickableItem(tab, "Active Location Preset", g_activePreset.load() - 1,
+        const int safePresetIndex = (g_activePreset.load() >= 1 &&
+                                     g_activePreset.load() <= 10)
+            ? g_activePreset.load() - 1 : 0;
+        sautils->AddClickableItem(tab, "Active Location Preset", safePresetIndex,
             0, 9, g_presetNames, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::ActivePreset)));
         logger->Info("SA Utils settings tab registered.");
