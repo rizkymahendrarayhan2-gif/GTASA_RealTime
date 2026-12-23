@@ -1165,7 +1165,7 @@ extern "C" void OnAllModsLoaded() {
             0, 1, kSyncModes, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::SyncMode)));
         const char* defaultPresetNames[10] = {
-            "Preset 1", "Preset 2", "Preset 3", "Preset 4", "Preset 5",
+            "Jakarta", "Tokyo", "Preset 3", "Preset 4", "Preset 5",
             "Preset 6", "Preset 7", "Preset 8", "Preset 9", "Preset 10"
         };
         for (int i = 0; i < 10; ++i) {
