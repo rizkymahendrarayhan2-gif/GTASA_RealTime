@@ -32,6 +32,7 @@ std::atomic<int> g_activePreset{1};
 std::atomic<int> g_presetUtcOffset{0};
 std::atomic<bool> g_presetTimezoneReady{false};
 ISAUtils* sautils = nullptr;
+const char* g_presetNames[10] = {};
 
 enum class ToggleSetting : intptr_t {
     Enable = 0,
@@ -285,18 +286,35 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             aml->MLSSetInt("RTWSyncWeather", g_syncWeather ? 1 : 0);
             if (!g_syncWeather) g_pendingWeather.store(-1);
             break;
-        case ToggleSetting::SyncMode:
+        case ToggleSetting::SyncMode: {
             g_syncMode.store(newValue);
-            aml->MLSSetInt("RTWSyncMode", newValue);
+            if (cfg) {
+                ConfigEntry* entry = cfg->Bind("SyncMode", "DEVICE", kSettings);
+                if (entry) {
+                    entry->SetString(newValue == 1 ? "LOCATION_PRESET" : "DEVICE");
+                    delete entry;
+                    cfg->Save();
+                }
+            }
             g_presetTimezoneReady.store(false);
             g_weatherRefreshRequested.store(true);
             break;
-        case ToggleSetting::ActivePreset:
-            g_activePreset.store(newValue + 1);
-            aml->MLSSetInt("RTWActivePreset", newValue + 1);
+        }
+        case ToggleSetting::ActivePreset: {
+            const int preset = newValue + 1;
+            g_activePreset.store(preset);
+            if (cfg) {
+                ConfigEntry* entry = cfg->Bind("ActivePreset", 1, kSettings);
+                if (entry) {
+                    entry->SetInt(preset);
+                    delete entry;
+                    cfg->Save();
+                }
+            }
             g_presetTimezoneReady.store(false);
             g_weatherRefreshRequested.store(true);
             break;
+        }
     }
 
     aml->MLSSaveFile();
@@ -335,9 +353,12 @@ extern "C" void OnAllModsLoaded() {
     if (aml->MLSGetInt("RTWEnabled", &stored)) g_enabled = (stored != 0);
     if (aml->MLSGetInt("RTWSyncClock", &stored)) g_syncClock = (stored != 0);
     if (aml->MLSGetInt("RTWSyncWeather", &stored)) g_syncWeather = (stored != 0);
-    if (aml->MLSGetInt("RTWSyncMode", &stored)) g_syncMode.store(stored == 1 ? 1 : 0);
-    if (aml->MLSGetInt("RTWActivePreset", &stored) && stored >= 1 && stored <= 10)
-        g_activePreset.store(stored);
+    if (cfg) {
+        const char* mode = cfg->GetString("SyncMode", "DEVICE", kSettings);
+        g_syncMode.store(mode && std::strcmp(mode, "LOCATION_PRESET") == 0 ? 1 : 0);
+        const int preset = cfg->GetInt("ActivePreset", 1, kSettings);
+        if (preset >= 1 && preset <= 10) g_activePreset.store(preset);
+    }
 
 #if defined(AML64)
     sautils = reinterpret_cast<ISAUtils*>(GetInterface("SAUtils"));
@@ -356,12 +377,20 @@ extern "C" void OnAllModsLoaded() {
         sautils->AddClickableItem(tab, "Sync Mode", g_syncMode.load(),
             0, 1, syncModes, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::SyncMode)));
-        const char* presetNames[] = {
+        const char* defaultPresetNames[] = {
             "Jakarta", "Tokyo", "Preset 3", "Preset 4", "Preset 5",
             "Preset 6", "Preset 7", "Preset 8", "Preset 9", "Preset 10"
         };
+        for (int i = 0; i < 10; ++i) {
+            char section[16];
+            std::snprintf(section, sizeof(section), "Preset%d", i + 1);
+            const char* configured = cfg
+                ? cfg->GetString("Name", defaultPresetNames[i], section)
+                : defaultPresetNames[i];
+            g_presetNames[i] = (configured && configured[0]) ? configured : defaultPresetNames[i];
+        }
         sautils->AddClickableItem(tab, "Active Location Preset", g_activePreset.load() - 1,
-            0, 9, presetNames, OnToggleChanged,
+            0, 9, g_presetNames, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::ActivePreset)));
         logger->Info("SA Utils settings tab registered.");
     } else {
