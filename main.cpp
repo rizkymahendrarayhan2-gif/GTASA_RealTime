@@ -41,6 +41,7 @@ std::atomic<bool> g_weatherRefreshRequested{false};
 std::atomic<int> g_syncMode{0}; // 0=DEVICE, 1=LOCATION_PRESET
 std::atomic<int> g_activePreset{1};
 std::atomic<int> g_weatherRefreshIntervalMinutes{15};
+std::atomic<unsigned int> g_locationConfigGeneration{0};
 std::atomic<int> g_presetUtcOffset{0};
 std::atomic<bool> g_presetTimezoneReady{false};
 ISAUtils* sautils = nullptr;
@@ -192,11 +193,6 @@ bool GetDeviceCoordinates(double& lat, double& lon) {
     };
     return readNumber("latitude", lat) && readNumber("longitude", lon) &&
            ValidCoordinates(lat, lon);
-}
-
-bool GetConfiguredCoordinates(double& lat, double& lon) {
-    if (g_syncMode.load() == 0) return GetDeviceCoordinates(lat, lon);
-    return GetPresetCoordinates(g_activePreset.load(), lat, lon);
 }
 
 int ReadWeatherCode(const char* json) {
@@ -460,8 +456,14 @@ void SyncClock() {
 
 bool FetchWeatherCode(int& code) {
 #if defined(AML64)
+    const unsigned int requestGeneration = g_locationConfigGeneration.load();
+    const int requestMode = g_syncMode.load();
+    const int requestPreset = g_activePreset.load();
     double lat = 0.0, lon = 0.0;
-    if (!GetConfiguredCoordinates(lat, lon)) {
+    const bool coordinatesValid = requestMode == 0
+        ? GetDeviceCoordinates(lat, lon)
+        : GetPresetCoordinates(requestPreset, lat, lon);
+    if (!coordinatesValid) {
         logger->Error("Invalid weather coordinates. Set Latitude and Longitude in the RealTime World INI.");
         return false;
     }
@@ -471,7 +473,6 @@ bool FetchWeatherCode(int& code) {
         lat, lon);
     // Network I/O runs only on the dedicated worker, never in the game hook.
     bool downloaded = aml->DownloadFileToData(url, response, sizeof(response));
-    if (downloaded) UpdateAstronomyAndForecast(response, lat, lon);
     if (!downloaded) {
         // Independent no-key fallback provider. wttr.in returns a WMO-like
         // weatherCode; intensity fields remain conservative when unavailable.
@@ -479,6 +480,10 @@ bool FetchWeatherCode(int& code) {
         std::snprintf(fallbackUrl, sizeof(fallbackUrl),
                       "https://wttr.in/%.4f,%.4f?format=j1", lat, lon);
         if (aml->DownloadFileToData(fallbackUrl, fallback, sizeof(fallback))) {
+            if (requestGeneration != g_locationConfigGeneration.load()) {
+                logger->Info("Discarding fallback weather response for an outdated location preset.");
+                return false;
+            }
             const char* p = std::strstr(fallback, "\"weatherCode\"");
             if (p && (p = std::strchr(p, ':'))) {
                 const int wttrCode = std::atoi(p + 1);
@@ -511,6 +516,11 @@ bool FetchWeatherCode(int& code) {
         logger->Info("All weather providers failed; keeping cached weather.");
         return false;
     }
+    if (requestGeneration != g_locationConfigGeneration.load()) {
+        logger->Info("Discarding weather response for an outdated location or sync mode.");
+        return false;
+    }
+    UpdateAstronomyAndForecast(response, lat, lon);
     code = ReadWeatherCode(response);
     double precipitation = 0.0, cloudCover = 0.0, windSpeed = 0.0;
     ReadJsonDouble(response, "precipitation", precipitation);
@@ -523,14 +533,14 @@ bool FetchWeatherCode(int& code) {
     g_weatherPrecipitationTenths.store(static_cast<int>(precipitation * 10.0));
     g_weatherCloudCover.store(static_cast<int>(cloudCover));
     g_weatherWindSpeed.store(static_cast<int>(windSpeed));
-    if (g_syncMode.load() == 1) {
+    if (requestMode == 1) {
         const char* offset = std::strstr(response, "\"utc_offset_seconds\"");
         if (offset && (offset = std::strchr(offset, ':'))) {
             const int seconds = std::atoi(offset + 1);
             if (seconds >= -43200 && seconds <= 50400) {
                 g_presetUtcOffset.store(seconds);
                 g_presetTimezoneReady.store(true);
-                const int preset = g_activePreset.load();
+                const int preset = requestPreset;
                 char offsetKey[64], timestampKey[64];
                 std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
                 std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
@@ -812,6 +822,12 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         case ToggleSetting::Enable:
             g_enabled = enabled;
             aml->MLSSetInt("RTWEnabled", g_enabled ? 1 : 0);
+            if (!enabled) {
+                g_pendingWeather.store(-1);
+                g_weatherTransitionTarget.store(-1);
+                g_weatherTransitionNext.store(-1);
+                g_weatherTransitionWmoCode.store(-1);
+            }
             break;
         case ToggleSetting::SyncClock:
             g_syncClock = enabled;
@@ -820,10 +836,16 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         case ToggleSetting::SyncWeather:
             g_syncWeather = enabled;
             aml->MLSSetInt("RTWSyncWeather", g_syncWeather ? 1 : 0);
-            if (!g_syncWeather) g_pendingWeather.store(-1);
+            if (!g_syncWeather) {
+                g_pendingWeather.store(-1);
+                g_weatherTransitionTarget.store(-1);
+                g_weatherTransitionNext.store(-1);
+                g_weatherTransitionWmoCode.store(-1);
+            }
             break;
         case ToggleSetting::SyncMode: {
             g_syncMode.store(newValue);
+            g_locationConfigGeneration.fetch_add(1);
             if (cfg) {
                 ConfigEntry* entry = cfg->Bind("SyncMode", "DEVICE", kSettings);
                 if (entry) {
@@ -841,6 +863,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         case ToggleSetting::ActivePreset: {
             const int preset = newValue + 1;
             g_activePreset.store(preset);
+            g_locationConfigGeneration.fetch_add(1);
             if (cfg) {
                 ConfigEntry* entry = cfg->Bind("ActivePreset", 1, kSettings);
                 if (entry) {
