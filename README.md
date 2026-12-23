@@ -8,8 +8,10 @@ ARM64 AML plugin source for GTA:SA Android 2.10.
 - Provides persistent `Enable`, `Sync Time`, and `Sync Weather` ON/OFF toggles (all default to ON).
 - Fetches current weather from Open-Meteo and maps it to GTA:SA weather.
 - Refines weather mapping using current precipitation, cloud cover, and wind speed; it updates GTA weather when the mapped in-game condition changes even if the broad WMO weather code stays the same.
-- Checks for weather changes every 15 minutes on a background worker; only changed weather is applied on the game thread, keeping network I/O out of the frame hook.
+- Checks for weather changes on a configurable 5, 15, 30, or 60-minute interval using a background worker; only changed weather is applied on the game thread, keeping network I/O out of the frame hook.
+- Offers staged weather changes between verified GTA weather states, avoiding direct jumps for common clear/cloudy/rain/storm/fog transitions. This is a discrete transition, not visual interpolation.
 - Stores the last successfully fetched weather code in AML persistent storage for offline fallback.
+- Caches current temperature, apparent temperature, humidity, pressure, wind direction, UV index, daylight flag, daily forecast high/low, rain probability, daily UV maximum, sunrise/sunset, and moon phase for offline inspection through AML diagnostics.
 - Does not require GTA:SA location permission: Device mode estimates location from the public IP address; Location Preset mode reads coordinates from the INI.
 
 ## Sync modes and location presets
@@ -48,7 +50,9 @@ Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset1
 - ARM64 only (`arm64-v8a`), targeting the supplied GTA:SA Android 2.10 ARM64 binary.
 - Requires SA Utils 1.4.0 or newer for the in-game settings tab.
 - Game function RVAs are specific to that exact `libGTASA.so`; other game builds may not be compatible.
-- Weather is checked online at startup and every 15 minutes while enabled. If the reported weather code changes, it is queued and applied on the game thread. The last successful code is cached and used offline; offline mode cannot detect new real-world changes.
+- Weather is checked online at startup and at the selected 5/15/30/60-minute interval while enabled. If the reported weather changes, it is queued and applied on the game thread. The last successful values are cached and used offline; offline mode cannot detect new real-world changes.
+- Staged weather transitions use discrete GTA weather IDs; they do not blend cloud, rain, fog, or lighting parameters frame-by-frame.
+- Cached forecast and astronomy values are logged/restored for offline diagnostics; this build does not add an in-game forecast display or change GTA's moon/solar lighting visuals.
 - Weather code mapping to GTA:SA weather IDs is approximate.
 - The clock correction change compiles for ARM64 but still requires on-device testing of Wanted/Busted respawns. No claim of runtime verification is made.
 
@@ -72,3 +76,11 @@ Build revision: adds Device (public-IP approximate geolocation) and Location Pre
 
 ## Weather intensity mapping
 The current Open-Meteo response includes WMO weather code, precipitation, cloud cover, and 10 m wind speed. These measurements refine the plugin's existing verified GTA weather IDs: clear (5), cloudy (8), rain (13), thunderstorm (18), and fog (19). The mapping is intentionally conservative and approximate; snow is represented by the cloudy fallback because a reliable snow-specific GTA weather mapping has not been validated for this target binary. The plugin compares the mapped GTA weather state, not only the WMO code, so meaningful intensity changes can trigger an update.
+
+
+## Extended weather data and refresh controls
+- Select the automatic weather refresh interval in the SA Utils tab: 5, 15, 30, or 60 minutes. The selection is saved in the plugin INI.
+- Current telemetry cached from Open-Meteo: temperature, apparent temperature, relative humidity, sea-level pressure, wind direction, UV index, and day/night flag.
+- Daily forecast cache: weather code, maximum precipitation probability, maximum/minimum temperature, and maximum UV index.
+- Sunrise and sunset local clock times are stored separately from the UTC solar calculation, and moon phase is cached.
+- Offline values are restored and reported in the AML log. They are informational cache data, not an in-game HUD or lighting overhaul.
