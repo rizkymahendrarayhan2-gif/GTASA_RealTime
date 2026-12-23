@@ -28,6 +28,10 @@ std::atomic<int> g_pendingWeather{-1};
 std::atomic<int> g_lastClockLogStamp{-1};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<int> g_lastGtaWeather{-1};
+std::atomic<int> g_weatherTransitionTarget{-1};
+std::atomic<int> g_weatherTransitionNext{-1};
+std::atomic<int64_t> g_weatherTransitionLastMs{0};
+
 std::atomic<int> g_weatherPrecipitationTenths{0};
 std::atomic<int> g_weatherCloudCover{0};
 std::atomic<int> g_weatherWindSpeed{0};
@@ -444,8 +448,8 @@ void WeatherRefreshWorker() {
                         code, g_weatherPrecipitationTenths.load() / 10.0,
                         g_weatherCloudCover.load(), g_weatherWindSpeed.load());
                     if (g_lastGtaWeather.load() != mappedWeather) {
-                        g_pendingWeather.store(code);
-                        logger->Info("Weather conditions changed; GTA weather %d queued (WMO %d).",
+                        BeginWeatherTransition(code);
+                        logger->Info("Weather conditions changed; staged GTA weather %d queued (WMO %d).",
                                      mappedWeather, code);
                     } else {
                         logger->Info("Mapped GTA weather unchanged; no in-game update needed.");
@@ -458,6 +462,102 @@ void WeatherRefreshWorker() {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         if (secondsUntilRefresh > 0) --secondsUntilRefresh;
     }
+}
+
+
+// Weather transitions use only the five GTA weather IDs already verified by
+// this plugin. This is a staged transition (not engine-level interpolation).
+// Each intermediate state is held briefly to avoid an abrupt one-frame jump.
+int NextWeatherTransitionStep(int current, int target) {
+    if (current == target) return target;
+    if (target == 18) { // thunderstorm: clear -> cloudy -> rain -> storm
+        if (current == 5) return 8;
+        if (current == 8) return 13;
+        if (current == 13) return 18;
+        if (current == 19) return 8;
+    }
+    if (target == 19) { // fog
+        if (current != 8) return 8;
+        return 19;
+    }
+    if (target == 13) { // rain
+        if (current == 5 || current == 19) return 8;
+        if (current == 8) return 13;
+    }
+    if (target == 8) return 8;
+    if (target == 5) { // clear
+        if (current == 18 || current == 13 || current == 19) return 8;
+        if (current == 8) return 5;
+    }
+    return target;
+}
+
+void BeginWeatherTransition(int weatherCode) {
+    const short target = ToGtaWeather(
+        weatherCode, g_weatherPrecipitationTenths.load() / 10.0,
+        g_weatherCloudCover.load(), g_weatherWindSpeed.load());
+    if (g_lastGtaWeather.load() < 0 || g_lastGtaWeather.load() == target) {
+        g_weatherTransitionTarget.store(-1);
+        g_weatherTransitionNext.store(-1);
+        g_pendingWeather.store(weatherCode);
+        return;
+    }
+    g_weatherTransitionTarget.store(target);
+    g_weatherTransitionNext.store(
+        NextWeatherTransitionStep(g_lastGtaWeather.load(), target));
+    g_weatherTransitionLastMs.store(0);
+    logger->Info("Staged weather transition started: GTA weather %d -> %d.",
+                 g_lastGtaWeather.load(), target);
+}
+
+void UpdateWeatherTransition() {
+    if (!g_enabled.load() || !g_syncWeather.load() || !g_game) return;
+    const int target = g_weatherTransitionTarget.load();
+    if (target < 0) return;
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t lastMs = g_weatherTransitionLastMs.load();
+    if (lastMs != 0 && nowMs - lastMs < 2500) return;
+    int next = g_weatherTransitionNext.load();
+    if (next < 0) return;
+    using Fn = void (*)(short);
+    reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(static_cast<short>(next));
+    g_lastGtaWeather.store(next);
+    g_weatherTransitionLastMs.store(nowMs);
+    if (next == target) {
+        g_weatherTransitionTarget.store(-1);
+        g_weatherTransitionNext.store(-1);
+        logger->Info("Staged weather transition completed at GTA weather %d.", target);
+    } else {
+        g_weatherTransitionNext.store(NextWeatherTransitionStep(next, target));
+    }
+}
+
+void RestoreOfflineForecastAndAstronomy() {
+    if (!aml) return;
+    int32_t code = -1, chance = -1, timestamp = 0;
+    if (aml->MLSGetInt("rtw_forecast_weather_code", &code) &&
+        aml->MLSGetInt("rtw_forecast_precip_probability", &chance) &&
+        code >= 0 && code <= 99 && chance >= 0 && chance <= 100) {
+        aml->MLSGetInt("rtw_forecast_timestamp", &timestamp);
+        const std::time_t now = std::time(nullptr);
+        const long long age = timestamp > 0 && now >= timestamp
+            ? static_cast<long long>(now) - timestamp : -1;
+        logger->Info("Offline forecast restored: WMO %d, precipitation chance %d%%, age %lld hours.",
+                     code, chance, age >= 0 ? age / 3600 : -1LL);
+    } else {
+        logger->Info("No valid offline forecast cache is available yet.");
+    }
+    int32_t sunrise = -1, sunset = -1, moon = -1;
+    const bool hasSunrise = aml->MLSGetInt("rtw_sunrise_utc_min", &sunrise);
+    const bool hasSunset = aml->MLSGetInt("rtw_sunset_utc_min", &sunset);
+    const bool hasMoon = aml->MLSGetInt("rtw_moon_phase", &moon);
+    if (hasSunrise && hasSunset && sunrise >= 0 && sunrise < 1440 &&
+        sunset >= 0 && sunset < 1440)
+        logger->Info("Offline solar data restored: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
+                     sunrise / 60, sunrise % 60, sunset / 60, sunset % 60);
+    if (hasMoon && moon >= 0 && moon <= 7)
+        logger->Info("Offline moon phase restored (index %d of 8).", moon);
 }
 
 void StartWeatherRefreshWorker() {
@@ -485,12 +585,15 @@ DECL_HOOKv(ClockUpdate) {
                 g_weatherCloudCover.load(), g_weatherWindSpeed.load());
             reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(mappedWeather);
             g_lastGtaWeather.store(mappedWeather);
+            g_weatherTransitionTarget.store(-1);
+            g_weatherTransitionNext.store(-1);
             aml->MLSSetInt("cached_weather_code", code);
             aml->MLSSetInt("cached_weather_timestamp",
                 static_cast<int32_t>(std::time(nullptr)));
             aml->MLSSaveFile();
-            logger->Info("Weather applied and cached (Open-Meteo code %d).", code);
+            logger->Info("Weather applied immediately from initial/offline cache (WMO %d).", code);
         }
+        UpdateWeatherTransition();
     }
 #endif
 }
@@ -656,8 +759,9 @@ extern "C" void OnAllModsLoaded() {
         logger->Error("SA Utils interface unavailable; in-game toggles were not registered.");
     }
 
+    RestoreOfflineForecastAndAstronomy();
     if (g_syncWeather && g_enabled) {
-        // Apply cached weather immediately as fallback while the worker fetches online data.
+        // Apply cached current weather immediately as fallback while the worker fetches online data.
         QueueCachedWeather();
     }
     if (g_enabled && (g_syncWeather ||
