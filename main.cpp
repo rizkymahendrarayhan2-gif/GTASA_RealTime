@@ -26,12 +26,18 @@ std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
 std::atomic<int> g_pendingWeather{-1};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<bool> g_weatherWorkerStarted{false};
+std::atomic<int> g_syncMode{0}; // 0=DEVICE, 1=LOCATION_PRESET
+std::atomic<int> g_activePreset{1};
+std::atomic<int> g_presetUtcOffset{0};
+std::atomic<bool> g_presetTimezoneReady{false};
 ISAUtils* sautils = nullptr;
 
 enum class ToggleSetting : intptr_t {
     Enable = 0,
     SyncClock = 1,
-    SyncWeather = 2
+    SyncWeather = 2,
+    SyncMode = 3,
+    ActivePreset = 4
 };
 
 const char* kOnOff[] = {
@@ -49,16 +55,45 @@ constexpr uintptr_t kClockUpdateRva = 0x04c20a4;
 #endif
 }
 
-bool GetConfiguredCoordinates(double& lat, double& lon) {
-    // GPS permission is deliberately not required. An AML .so cannot add
-    // permissions to the host APK manifest, so coordinates come from the mod INI.
-    // Default: approximate Bekasi city center; editable by the user.
-    if (!cfg) return false;
-    lat = static_cast<double>(cfg->GetFloat("Latitude", -6.2383f, kSettings));
-    lon = static_cast<double>(cfg->GetFloat("Longitude", 106.9756f, kSettings));
-    return lat >= -90.0 && lat <= 90.0 &&
-           lon >= -180.0 && lon <= 180.0 &&
+bool ValidCoordinates(double lat, double lon) {
+    return lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0 &&
            !(lat == 0.0 && lon == 0.0);
+}
+
+bool GetPresetCoordinates(int preset, double& lat, double& lon) {
+    if (!cfg || preset < 1 || preset > 10) return false;
+    char section[16];
+    std::snprintf(section, sizeof(section), "Preset%d", preset);
+    lat = static_cast<double>(cfg->GetFloat("Latitude", 0.0f, section));
+    lon = static_cast<double>(cfg->GetFloat("Longitude", 0.0f, section));
+    return ValidCoordinates(lat, lon);
+}
+
+// Device mode uses public-IP geolocation as a permission-free fallback.
+// It is approximate and may resolve to the carrier/VPN gateway, not the phone's GPS.
+bool GetDeviceCoordinates(double& lat, double& lon) {
+    char response[4096]{};
+    if (!aml->DownloadFileToData("https://ipapi.co/json/", response, sizeof(response)))
+        return false;
+    auto readNumber = [&](const char* key, double& value) -> bool {
+        char token[48];
+        std::snprintf(token, sizeof(token), "\\"%s\\"",
+                      key);
+        const char* p = std::strstr(response, token);
+        if (!p || !(p = std::strchr(p, ':'))) return false;
+        ++p;
+        while (*p == ' ' || *p == '\\t') ++p;
+        char* end = nullptr;
+        value = std::strtod(p, &end);
+        return end != p;
+    };
+    return readNumber("latitude", lat) && readNumber("longitude", lon) &&
+           ValidCoordinates(lat, lon);
+}
+
+bool GetConfiguredCoordinates(double& lat, double& lon) {
+    if (g_syncMode.load() == 0) return GetDeviceCoordinates(lat, lon);
+    return GetPresetCoordinates(g_activePreset.load(), lat, lon);
 }
 
 int ReadWeatherCode(const char* json) {
@@ -81,12 +116,16 @@ short ToGtaWeather(int code) {
 }
 
 bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
-    // Use the device's local timezone through the C runtime. This avoids JNI
-    // calls on the game thread and gives a cheap clock read on every game tick.
     const std::time_t now = std::time(nullptr);
     std::tm local{};
-    if (now == static_cast<std::time_t>(-1) || !localtime_r(&now, &local))
+    if (now == static_cast<std::time_t>(-1)) return false;
+    if (g_syncMode.load() == 1) {
+        if (!g_presetTimezoneReady.load()) return false;
+        const std::time_t presetLocal = now + g_presetUtcOffset.load();
+        if (!gmtime_r(&presetLocal, &local)) return false;
+    } else if (!localtime_r(&now, &local)) {
         return false;
+    }
     if (local.tm_hour < 0 || local.tm_hour > 23 ||
         local.tm_min < 0 || local.tm_min > 59 ||
         local.tm_mday < 1 || local.tm_mday > 31)
@@ -133,7 +172,7 @@ bool FetchWeatherCode(int& code) {
     }
     char url[512], response[4096]{};
     std::snprintf(url, sizeof(url),
-        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code",
+        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code&timezone=auto",
         lat, lon);
     // Network I/O runs only on the dedicated worker, never in the game hook.
     if (!aml->DownloadFileToData(url, response, sizeof(response))) {
@@ -141,6 +180,16 @@ bool FetchWeatherCode(int& code) {
         return false;
     }
     code = ReadWeatherCode(response);
+    if (g_syncMode.load() == 1) {
+        const char* offset = std::strstr(response, "\\"utc_offset_seconds\\"");
+        if (offset && (offset = std::strchr(offset, ':'))) {
+            const int seconds = std::atoi(offset + 1);
+            if (seconds >= -43200 && seconds <= 50400) {
+                g_presetUtcOffset.store(seconds);
+                g_presetTimezoneReady.store(true);
+            }
+        }
+    }
     if (code < 0) {
         logger->Info("Weather response could not be parsed; keeping the last cached weather.");
         return false;
@@ -228,6 +277,16 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             aml->MLSSetInt("RTWSyncWeather", g_syncWeather ? 1 : 0);
             if (!g_syncWeather) g_pendingWeather.store(-1);
             break;
+        case ToggleSetting::SyncMode:
+            g_syncMode.store(newValue);
+            aml->MLSSetInt("RTWSyncMode", newValue);
+            g_presetTimezoneReady.store(false);
+            break;
+        case ToggleSetting::ActivePreset:
+            g_activePreset.store(newValue + 1);
+            aml->MLSSetInt("RTWActivePreset", newValue + 1);
+            g_presetTimezoneReady.store(false);
+            break;
     }
 
     aml->MLSSaveFile();
@@ -242,6 +301,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         StartWeatherRefreshWorker();
     }
 
+    if (g_enabled && g_syncWeather) StartWeatherRefreshWorker();
     if (g_enabled && g_syncClock) SyncClock();
 }
 
@@ -265,6 +325,9 @@ extern "C" void OnAllModsLoaded() {
     if (aml->MLSGetInt("RTWEnabled", &stored)) g_enabled = (stored != 0);
     if (aml->MLSGetInt("RTWSyncClock", &stored)) g_syncClock = (stored != 0);
     if (aml->MLSGetInt("RTWSyncWeather", &stored)) g_syncWeather = (stored != 0);
+    if (aml->MLSGetInt("RTWSyncMode", &stored)) g_syncMode.store(stored == 1 ? 1 : 0);
+    if (aml->MLSGetInt("RTWActivePreset", &stored) && stored >= 1 && stored <= 10)
+        g_activePreset.store(stored);
 
 #if defined(AML64)
     sautils = reinterpret_cast<ISAUtils*>(GetInterface("SAUtils"));
@@ -279,6 +342,17 @@ extern "C" void OnAllModsLoaded() {
         sautils->AddClickableItem(tab, "Sync Weather", g_syncWeather ? 1 : 0,
             0, 1, kOnOff, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::SyncWeather)));
+        const char* syncModes[] = {"Device", "Location Preset"};
+        sautils->AddClickableItem(tab, "Sync Mode", g_syncMode.load(),
+            0, 1, syncModes, OnToggleChanged,
+            reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::SyncMode)));
+        const char* presetNames[] = {
+            "Jakarta", "Tokyo", "Preset 3", "Preset 4", "Preset 5",
+            "Preset 6", "Preset 7", "Preset 8", "Preset 9", "Preset 10"
+        };
+        sautils->AddClickableItem(tab, "Active Location Preset", g_activePreset.load() - 1,
+            0, 9, presetNames, OnToggleChanged,
+            reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::ActivePreset)));
         logger->Info("SA Utils settings tab registered.");
     } else {
         logger->Error("SA Utils interface unavailable; in-game toggles were not registered.");
