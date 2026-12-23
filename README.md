@@ -50,7 +50,7 @@ Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset1
 - ARM64 only (`arm64-v8a`), targeting the supplied GTA:SA Android 2.10 ARM64 binary.
 - Requires SA Utils 1.4.0 or newer for the in-game settings tab.
 - Game function RVAs are specific to that exact `libGTASA.so`; other game builds may not be compatible.
-- Weather is checked online at startup and at the selected 5/15/30/60-minute interval while enabled. If the reported weather changes, it is queued and applied on the game thread. The last successful values are cached and used offline; offline mode cannot detect new real-world changes.
+- Weather is checked online at startup and at the selected 5/15/30/60-minute interval while enabled. Failed requests use bounded retry delays (1, 2, 4, 8, then 15 minutes) before returning to the selected refresh interval. If the reported weather changes, it is queued and applied on the game thread. The last successful values are cached and used offline; offline mode cannot detect new real-world changes.
 - Staged weather transitions use discrete GTA weather IDs; they do not blend cloud, rain, fog, or lighting parameters frame-by-frame.
 - Cached forecast and astronomy values are logged/restored for offline diagnostics; this build does not add an in-game forecast display or change GTA's moon/solar lighting visuals.
 - Weather code mapping to GTA:SA weather IDs is approximate.
@@ -75,7 +75,7 @@ Build revision: adds Device (public-IP approximate geolocation) and Location Pre
 
 
 ## Weather intensity mapping
-The current Open-Meteo response includes WMO weather code, precipitation, cloud cover, and 10 m wind speed. These measurements refine the plugin's existing verified GTA weather IDs: clear (5), cloudy (8), rain (13), thunderstorm (18), and fog (19). The mapping is intentionally conservative and approximate; snow is represented by the cloudy fallback because a reliable snow-specific GTA weather mapping has not been validated for this target binary. The plugin compares the mapped GTA weather state, not only the WMO code, so meaningful intensity changes can trigger an update.
+The current Open-Meteo response includes WMO weather code, precipitation, cloud cover, and 10 m wind speed. These measurements refine the plugin's existing verified GTA weather IDs: clear (5), cloudy (8), rain (13), thunderstorm (18), and fog (19). The mapping is intentionally conservative and approximate; heavy rain or high wind alone is no longer classified as thunderstorm. Thunderstorm IDs are reserved for WMO thunderstorm codes. Snow is represented by the cloudy fallback because a reliable snow-specific GTA weather mapping has not been validated for this target binary. The plugin compares the mapped GTA weather state, not only the WMO code, so meaningful intensity changes can trigger an update.
 
 
 ## Extended weather data and refresh controls
@@ -84,3 +84,6 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Daily forecast cache: weather code, maximum precipitation probability, maximum/minimum temperature, and maximum UV index.
 - Sunrise and sunset local clock times are stored separately from the UTC solar calculation, and moon phase is cached.
 - Offline values are restored and reported in the AML log. They are informational cache data, not an in-game HUD or lighting overhaul.
+
+
+- Weather request retries use bounded backoff (1, 2, 4, 8, and 15 minutes) after failures, reducing the chance that a temporary outage leaves the plugin waiting for the full configured interval.
