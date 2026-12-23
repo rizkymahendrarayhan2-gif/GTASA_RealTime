@@ -34,7 +34,7 @@ bool EnsureDirectoryTree(const char* path) {
     std::snprintf(work, sizeof(work), "%s", path);
     for (char* p = work + 1; *p; ++p) {
         if (*p != '/') continue;
-        *p = '\\0';
+        *p = '\0';
         if (mkdir(work, 0700) != 0) {
             struct stat st{};
             if (stat(work, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
@@ -59,14 +59,14 @@ bool TryInitFileLogAt(const char* base, const char* label) {
     FILE* f = std::fopen(path, "a");
     if (!f) return false;
     std::snprintf(g_fileLogPath, sizeof(g_fileLogPath), "%s", path);
-    std::fprintf(f, "\\n--- RealTime World session started (%s) ---\\n", label);
+    std::fprintf(f, "\n--- RealTime World session started (%s) ---\n", label);
     std::fclose(f);
     return true;
 }
 
 void InitFileLog(bool enabled) {
     std::lock_guard<std::mutex> lock(g_fileLogMutex);
-    g_fileLogPath[0] = '\\0';
+    g_fileLogPath[0] = '\0';
     g_fileLogEnabled.store(enabled);
     if (!enabled) return;
     if (!aml) return;
@@ -105,7 +105,7 @@ void RTWWriteLog(const char* level,const char* fmt,va_list args){
     FILE* f=std::fopen(g_fileLogPath,"a"); if(!f)return;
     std::time_t now=std::time(nullptr);std::tm tmv{};char stamp[32]="time-unavailable";
     if(now!=(std::time_t)-1&&localtime_r(&now,&tmv))std::strftime(stamp,sizeof(stamp),"%Y-%m-%d %H:%M:%S",&tmv);
-    std::fprintf(f,"[%s] [%s] %s\\n",stamp,level,msg);std::fclose(f);
+    std::fprintf(f,"[%s] [%s] %s\n",stamp,level,msg);std::fclose(f);
 }
 void RTWInfo(const char* fmt,...){va_list a;va_start(a,fmt);RTWWriteLog("INFO",fmt,a);va_end(a);}
 void RTWError(const char* fmt,...){va_list a;va_start(a,fmt);RTWWriteLog("ERROR",fmt,a);va_end(a);}
@@ -433,7 +433,7 @@ bool ParseFirstArrayString(const char* json, const char* key, char* out, size_t 
     const size_t length = static_cast<size_t>(end - p);
     const size_t copyLength = length < outSize - 1 ? length : outSize - 1;
     std::memcpy(out, p, copyLength);
-    out[copyLength] = '\\0';
+    out[copyLength] = '\0';
     return copyLength > 0;
 }
 
