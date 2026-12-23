@@ -163,7 +163,7 @@ int ReadWeatherCode(const char* json) {
     const char* p = json ? std::strstr(json, "\"weather_code\"") : nullptr;
     if (!p || !(p = std::strchr(p, ':'))) return -1;
     ++p;
-    while (*p == ' ' || *p == '\\t') ++p;
+    while (*p == ' ' || *p == '\t') ++p;
     return (*p >= '0' && *p <= '9') ? std::atoi(p) : -1;
 }
 
@@ -174,7 +174,7 @@ bool ReadJsonDouble(const char* json, const char* key, double& value) {
     const char* p = std::strstr(json, token);
     if (!p || !(p = std::strchr(p, ':'))) return false;
     ++p;
-    while (*p == ' ' || *p == '\\t') ++p;
+    while (*p == ' ' || *p == '\t') ++p;
     char* end = nullptr;
     value = std::strtod(p, &end);
     return end != p;
