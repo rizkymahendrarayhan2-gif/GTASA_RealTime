@@ -78,7 +78,7 @@ bool GetDeviceCoordinates(double& lat, double& lon) {
         return false;
     auto readNumber = [&](const char* key, double& value) -> bool {
         char token[48];
-        std::snprintf(token, sizeof(token), "\\"%s\\"",
+        std::snprintf(token, sizeof(token), "\"%s\"", key);
                       key);
         const char* p = std::strstr(response, token);
         if (!p || !(p = std::strchr(p, ':'))) return false;
@@ -182,7 +182,7 @@ bool FetchWeatherCode(int& code) {
     }
     code = ReadWeatherCode(response);
     if (g_syncMode.load() == 1) {
-        const char* offset = std::strstr(response, "\\"utc_offset_seconds\\"");
+        const char* offset = std::strstr(response, "\"utc_offset_seconds\"");
         if (offset && (offset = std::strchr(offset, ':'))) {
             const int seconds = std::atoi(offset + 1);
             if (seconds >= -43200 && seconds <= 50400) {
