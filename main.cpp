@@ -351,6 +351,28 @@ bool ReadJsonDouble(const char* json, const char* key, double& value) {
     return end != p;
 }
 
+bool ReadJsonDoubleInObject(const char* json, const char* objectKey,
+                            const char* key, double& value) {
+    if (!json || !objectKey || !key) return false;
+    char objectToken[80], token[64];
+    std::snprintf(objectToken, sizeof(objectToken), "\"%s\"", objectKey);
+    std::snprintf(token, sizeof(token), "\"%s\"", key);
+    const char* object = std::strstr(json, objectToken);
+    if (!object) return false;
+    const char* begin = std::strchr(object, '{');
+    if (!begin) return false;
+    const char* endObject = std::strchr(begin, '}');
+    if (!endObject) return false;
+    const char* p = std::strstr(begin, token);
+    if (!p || p >= endObject || !(p = std::strchr(p, ':')) || p >= endObject)
+        return false;
+    ++p;
+    while (p < endObject && (*p == ' ' || *p == '\t')) ++p;
+    char* end = nullptr;
+    value = std::strtod(p, &end);
+    return end != p && end <= endObject;
+}
+
 void SavePresetTimezoneOffset(int preset, int seconds) {
     if (!aml || preset < 1 || preset > 10 ||
         seconds < -43200 || seconds > 50400) return;
@@ -376,10 +398,25 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon) {
         return false;
     }
     double offsetValue = 0.0;
-    bool found = ReadJsonDouble(response, "utc_offset_seconds", offsetValue);
+    bool found = ReadJsonDouble(response, "currentUtcOffsetSeconds", offsetValue) ||
+                 ReadJsonDouble(response, "utcOffsetSeconds", offsetValue) ||
+                 ReadJsonDouble(response, "utc_offset_seconds", offsetValue);
     if (!found) {
-        // TimeAPI may expose the offset as currentUtcOffset.seconds.
-        found = ReadJsonDouble(response, "seconds", offsetValue);
+        // TimeAPI coordinate responses can expose currentUtcOffset as a
+        // structured hours/minutes/seconds object. Never read the unrelated
+        // top-level "seconds" field, which is the current clock's seconds.
+        double hours = 0.0, minutes = 0.0, remainder = 0.0;
+        const bool hasHours = ReadJsonDoubleInObject(response, "currentUtcOffset", "hours", hours);
+        const bool hasMinutes = ReadJsonDoubleInObject(response, "currentUtcOffset", "minutes", minutes);
+        const bool hasSeconds = ReadJsonDoubleInObject(response, "currentUtcOffset", "seconds", remainder);
+        if (hasHours && (hasMinutes || hasSeconds)) {
+            const double signSource = hours != 0.0 ? hours : (minutes != 0.0 ? minutes : remainder);
+            const double sign = signSource < 0.0 ? -1.0 : 1.0;
+            offsetValue = sign * (std::fabs(hours) * 3600.0 +
+                                  std::fabs(minutes) * 60.0 +
+                                  std::fabs(remainder));
+            found = true;
+        }
     }
     if (!found || offsetValue < -43200.0 || offsetValue > 50400.0) {
         RTWInfo("Timezone fallback returned no valid UTC offset.");
