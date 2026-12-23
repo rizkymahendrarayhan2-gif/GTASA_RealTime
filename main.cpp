@@ -42,6 +42,11 @@ void RTWWriteLog(const char* level,const char* fmt,va_list args){
     if(logger){if(std::strcmp(level,"ERROR")==0)logger->Error("%s",msg);else logger->Info("%s",msg);}
     std::lock_guard<std::mutex> lock(g_fileLogMutex);
     if(!g_fileLogPath[0])return;
+    struct stat logStat{};
+    if(stat(g_fileLogPath,&logStat)==0 && logStat.st_size>1024*1024){
+        char oldPath[544];std::snprintf(oldPath,sizeof(oldPath),"%s.old",g_fileLogPath);
+        std::remove(oldPath);std::rename(g_fileLogPath,oldPath);
+    }
     FILE* f=std::fopen(g_fileLogPath,"a"); if(!f)return;
     std::time_t now=std::time(nullptr);std::tm tmv{};char stamp[32]="time-unavailable";
     if(now!=(std::time_t)-1&&localtime_r(&now,&tmv))std::strftime(stamp,sizeof(stamp),"%Y-%m-%d %H:%M:%S",&tmv);
@@ -519,7 +524,10 @@ bool FetchWeatherCode(int& code) {
         ? GetDeviceCoordinates(lat, lon)
         : GetPresetCoordinates(requestPreset, lat, lon);
     if (!coordinatesValid) {
-        RTWError("Invalid weather coordinates. Set Latitude and Longitude in the RealTime World INI.");
+        if (requestMode == 0)
+            RTWError("Device-mode public-IP geolocation failed or returned invalid coordinates; check internet/provider availability.");
+        else
+            RTWError("Preset %d has invalid coordinates. Check Latitude and Longitude in the RealTime World INI.",requestPreset);
         return false;
     }
     char url[768], response[8192]{};
