@@ -1083,7 +1083,10 @@ extern "C" void OnAllModsLoaded() {
     // was actually opened successfully, never a guessed candidate.
     if (g_fileLogPath[0]) {
         SaveConfigString("LogPath", g_fileLogPath, kSettings);
-        RTWInfo("File diagnostics initialized: %s", g_fileLogPath);
+        if (logEnabled)
+            RTWInfo("File diagnostics initialized: %s", g_fileLogPath);
+        else
+            RTWInfo("File logging disabled; writable log location detected: %s", g_fileLogPath);
     } else if (!logEnabled) {
         SaveConfigString("LogPath", "unavailable", kSettings);
         RTWInfo("File logging is disabled; no log file is created or written.");
