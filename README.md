@@ -3,7 +3,7 @@
 ARM64 AML plugin source for GTA:SA Android 2.10.
 
 ## Features
-- Synchronizes the GTA clock to Android's local device time.
+- Synchronizes the GTA clock to Android's local device time on every clock-update hook, correcting scripted time overrides such as Wanted/Busted respawns on the next game clock update.
 - Adds a `RealTime World` settings tab through SA Utils, accessible from the game's Settings screen from both the main menu and pause menu.
 - Provides persistent `Enable`, `Sync Time`, and `Sync Weather` ON/OFF toggles (all default to ON).
 - Fetches current weather from Open-Meteo and maps it to GTA:SA weather.
@@ -29,7 +29,7 @@ The default coordinates are an approximate Bekasi city-center location. Change t
 - Game function RVAs are specific to that exact `libGTASA.so`; other game builds may not be compatible.
 - Weather is checked online at startup and every 15 minutes while enabled. If the reported weather code changes, it is queued and applied on the game thread. The last successful code is cached and used offline; offline mode cannot detect new real-world changes.
 - Weather code mapping to GTA:SA weather IDs is approximate.
-- The game clock/weather behavior still requires testing in the actual game on device.
+- The clock correction change compiles for ARM64 but still requires on-device testing of Wanted/Busted respawns. No claim of runtime verification is made.
 
 ## Build
 Build with Android NDK r27c and the AML SDK headers using the included GitHub Actions workflow.
