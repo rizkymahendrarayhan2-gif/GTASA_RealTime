@@ -442,7 +442,7 @@ bool FetchWeatherCode(int& code) {
     }
     char url[768], response[8192]{};
     std::snprintf(url, sizeof(url),
-        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,precipitation,cloud_cover,wind_speed_10m&daily=weather_code,precipitation_probability_max,sunrise,sunset&forecast_days=1&timezone=auto",
+        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,uv_index,is_day&daily=weather_code,precipitation_probability_max,temperature_2m_max,temperature_2m_min,uv_index_max,sunrise,sunset&forecast_days=1&timezone=auto",
         lat, lon);
     // Network I/O runs only on the dedicated worker, never in the game hook.
     bool downloaded = aml->DownloadFileToData(url, response, sizeof(response));
