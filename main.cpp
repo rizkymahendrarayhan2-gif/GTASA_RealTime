@@ -26,6 +26,7 @@ std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
 std::atomic<int> g_pendingWeather{-1};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<bool> g_weatherWorkerStarted{false};
+std::atomic<bool> g_weatherRefreshRequested{false};
 std::atomic<int> g_syncMode{0}; // 0=DEVICE, 1=LOCATION_PRESET
 std::atomic<int> g_activePreset{1};
 std::atomic<int> g_presetUtcOffset{0};
@@ -201,22 +202,29 @@ bool FetchWeatherCode(int& code) {
 }
 
 void WeatherRefreshWorker() {
-    constexpr auto kRefreshInterval = std::chrono::minutes(15);
+    constexpr int kRefreshIntervalSeconds = 15 * 60;
+    int secondsUntilRefresh = 0; // Fetch once immediately after startup.
     logger->Info("Weather auto-refresh worker started (15-minute interval).");
     for (;;) {
-        if (g_enabled.load() && g_syncWeather.load()) {
-            int code = -1;
-            if (FetchWeatherCode(code)) {
-                const int previous = g_lastWeatherCode.exchange(code);
-                if (previous < 0 || ToGtaWeather(previous) != ToGtaWeather(code)) {
-                    g_pendingWeather.store(code);
-                    logger->Info("Real-world weather changed; new GTA weather queued (code %d).", code);
-                } else {
-                    logger->Info("Weather unchanged; no in-game update needed.");
+        const bool requested = g_weatherRefreshRequested.exchange(false);
+        if (requested || secondsUntilRefresh <= 0) {
+            if (g_enabled.load() && g_syncWeather.load()) {
+                int code = -1;
+                if (FetchWeatherCode(code)) {
+                    const int previous = g_lastWeatherCode.exchange(code);
+                    if (previous < 0 || ToGtaWeather(previous) != ToGtaWeather(code)) {
+                        g_pendingWeather.store(code);
+                        logger->Info("Real-world weather changed; new GTA weather queued (code %d).", code);
+                    } else {
+                        logger->Info("Weather unchanged; no in-game update needed.");
+                    }
                 }
             }
+            secondsUntilRefresh = kRefreshIntervalSeconds;
         }
-        std::this_thread::sleep_for(kRefreshInterval);
+        // Short polling interval lets mode/preset changes request an immediate refresh.
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (secondsUntilRefresh > 0) --secondsUntilRefresh;
     }
 }
 
@@ -281,11 +289,13 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             g_syncMode.store(newValue);
             aml->MLSSetInt("RTWSyncMode", newValue);
             g_presetTimezoneReady.store(false);
+            g_weatherRefreshRequested.store(true);
             break;
         case ToggleSetting::ActivePreset:
             g_activePreset.store(newValue + 1);
             aml->MLSSetInt("RTWActivePreset", newValue + 1);
             g_presetTimezoneReady.store(false);
+            g_weatherRefreshRequested.store(true);
             break;
     }
 
