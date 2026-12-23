@@ -351,6 +351,47 @@ bool ReadJsonDouble(const char* json, const char* key, double& value) {
     return end != p;
 }
 
+void SavePresetTimezoneOffset(int preset, int seconds) {
+    if (!aml || preset < 1 || preset > 10 ||
+        seconds < -43200 || seconds > 50400) return;
+    g_presetUtcOffset.store(seconds);
+    g_presetTimezoneReady.store(true);
+    char offsetKey[64], timestampKey[64];
+    std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
+    std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
+    aml->MLSSetInt(offsetKey, seconds);
+    aml->MLSSetInt(timestampKey, static_cast<int32_t>(std::time(nullptr)));
+    aml->MLSSaveFile();
+}
+
+bool FetchTimezoneOffsetFallback(int preset, double lat, double lon) {
+    if (!aml || preset < 1 || preset > 10 ||
+        !ValidCoordinates(lat, lon)) return false;
+    char url[320], response[4096]{};
+    std::snprintf(url, sizeof(url),
+        "https://timeapi.io/api/Time/current/coordinate?latitude=%.5f&longitude=%.5f",
+        lat, lon);
+    if (!aml->DownloadFileToData(url, response, sizeof(response))) {
+        RTWInfo("Timezone fallback provider (TimeAPI.io) is unavailable.");
+        return false;
+    }
+    double offsetValue = 0.0;
+    bool found = ReadJsonDouble(response, "utc_offset_seconds", offsetValue);
+    if (!found) {
+        // TimeAPI may expose the offset as currentUtcOffset.seconds.
+        found = ReadJsonDouble(response, "seconds", offsetValue);
+    }
+    if (!found || offsetValue < -43200.0 || offsetValue > 50400.0) {
+        RTWInfo("Timezone fallback returned no valid UTC offset.");
+        return false;
+    }
+    const int seconds = static_cast<int>(offsetValue);
+    SavePresetTimezoneOffset(preset, seconds);
+    RTWInfo("Preset %d timezone obtained from TimeAPI.io (UTC offset %d seconds).",
+            preset, seconds);
+    return true;
+}
+
 // Intensity refinement uses only the weather IDs already verified in this mod.
 short ToGtaWeather(int code,double precipitation,double cloudCover,double windSpeed){
     (void)windSpeed;
@@ -668,7 +709,11 @@ bool FetchWeatherCode(int& code) {
                     g_weatherPrecipitationTenths.store(0);
                     g_weatherCloudCover.store(50);
                     g_weatherWindSpeed.store(0);
-                    if(requestMode==1)SavePresetWeatherCache(requestPreset,code,0,50,0);
+                    if(requestMode==1) {
+                        SavePresetWeatherCache(requestPreset,code,0,50,0);
+                        if (!g_presetTimezoneReady.load())
+                            FetchTimezoneOffsetFallback(requestPreset, lat, lon);
+                    }
                     return true;
                 }
             }
@@ -694,20 +739,12 @@ bool FetchWeatherCode(int& code) {
     g_weatherCloudCover.store(static_cast<int>(cloudCover));
     g_weatherWindSpeed.store(static_cast<int>(windSpeed));
     if (requestMode == 1) {
-        const char* offset = std::strstr(response, "\"utc_offset_seconds\"");
-        if (offset && (offset = std::strchr(offset, ':'))) {
-            const int seconds = std::atoi(offset + 1);
-            if (seconds >= -43200 && seconds <= 50400) {
-                g_presetUtcOffset.store(seconds);
-                g_presetTimezoneReady.store(true);
-                const int preset = requestPreset;
-                char offsetKey[64], timestampKey[64];
-                std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
-                std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
-                aml->MLSSetInt(offsetKey, seconds);
-                aml->MLSSetInt(timestampKey, static_cast<int32_t>(std::time(nullptr)));
-                aml->MLSSaveFile();
-            }
+        double offsetValue = 0.0;
+        if (ReadJsonDouble(response, "utc_offset_seconds", offsetValue) &&
+            offsetValue >= -43200.0 && offsetValue <= 50400.0) {
+            SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue));
+        } else if (!g_presetTimezoneReady.load()) {
+            FetchTimezoneOffsetFallback(requestPreset, lat, lon);
         }
     }
     if (code < 0) {
