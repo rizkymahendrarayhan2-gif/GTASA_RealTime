@@ -522,16 +522,21 @@ void BeginWeatherTransition(int weatherCode);
 
 void WeatherRefreshWorker() {
     int secondsUntilRefresh = 0; // Fetch once immediately after startup.
-    logger->Info("Weather auto-refresh worker started (15-minute interval).");
+    int consecutiveFailures = 0;
+    logger->Info("Weather auto-refresh worker started.");
     for (;;) {
         const bool requested = g_weatherRefreshRequested.exchange(false);
         if (requested || secondsUntilRefresh <= 0) {
             const bool needWeather = g_syncWeather.load();
             const bool needPresetTimezone = g_syncMode.load() == 1 &&
                 g_syncClock.load() && !g_presetTimezoneReady.load();
+            bool attemptedFetch = false;
+            bool fetchSucceeded = false;
             if (g_enabled.load() && (needWeather || needPresetTimezone)) {
+                attemptedFetch = true;
                 int code = -1;
-                if (FetchWeatherCode(code) && needWeather && g_syncWeather.load()) {
+                fetchSucceeded = FetchWeatherCode(code);
+                if (fetchSucceeded && needWeather && g_syncWeather.load()) {
                     g_lastWeatherCode.store(code);
                     const short mappedWeather = ToGtaWeather(
                         code, g_weatherPrecipitationTenths.load() / 10.0,
@@ -548,7 +553,20 @@ void WeatherRefreshWorker() {
             int intervalMinutes = g_weatherRefreshIntervalMinutes.load();
             if (intervalMinutes != 5 && intervalMinutes != 15 &&
                 intervalMinutes != 30 && intervalMinutes != 60) intervalMinutes = 15;
-            secondsUntilRefresh = intervalMinutes * 60;
+            if (attemptedFetch && !fetchSucceeded) {
+                ++consecutiveFailures;
+                // Retry quickly after transient network/provider errors, then
+                // cap retries at 15 minutes to avoid hammering either endpoint.
+                const int retryDelays[] = {60, 120, 240, 480, 900};
+                const int retryIndex = consecutiveFailures <= 5
+                    ? consecutiveFailures - 1 : 4;
+                secondsUntilRefresh = retryDelays[retryIndex];
+                logger->Info("Weather fetch failed; retry scheduled in %d seconds (failure %d).",
+                             secondsUntilRefresh, consecutiveFailures);
+            } else {
+                if (fetchSucceeded) consecutiveFailures = 0;
+                secondsUntilRefresh = intervalMinutes * 60;
+            }
         }
         // Short polling interval lets mode/preset changes request an immediate refresh.
         std::this_thread::sleep_for(std::chrono::seconds(1));
