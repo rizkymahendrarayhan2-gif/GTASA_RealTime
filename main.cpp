@@ -4,6 +4,7 @@
 #include "isautils.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <cstdint>
@@ -195,6 +196,100 @@ short ToGtaWeather(int code, double precipitation, double cloudCover,
     return 5;
 }
 
+
+// Lightweight astronomy calculations. These are informational data and do not
+// modify GTA's timecycle or lighting files.
+double NormalizeDegrees(double value) {
+    value = std::fmod(value, 360.0);
+    return value < 0.0 ? value + 360.0 : value;
+}
+double DegreesToRadians(double value) { return value * 3.14159265358979323846 / 180.0; }
+double RadiansToDegrees(double value) { return value * 180.0 / 3.14159265358979323846; }
+
+bool CalculateSunEventUtc(int year, int month, int day, double latitude,
+                          double longitude, bool sunrise, int& minutesUtc) {
+    if (latitude < -89.8 || latitude > 89.8) return false;
+    const int N1 = static_cast<int>(std::floor(275.0 * month / 9.0));
+    const int N2 = static_cast<int>(std::floor((month + 9.0) / 12.0));
+    const int N3 = 1 + static_cast<int>(std::floor((year - 4.0 * std::floor(year / 4.0) + 2.0) / 3.0));
+    const int dayOfYear = N1 - (N2 * N3) + day - 30;
+    const double lngHour = longitude / 15.0;
+    const double t = dayOfYear + ((sunrise ? 6.0 : 18.0) - lngHour) / 24.0;
+    const double M = (0.9856 * t) - 3.289;
+    double L = M + (1.916 * std::sin(DegreesToRadians(M))) +
+               (0.020 * std::sin(2.0 * DegreesToRadians(M))) + 282.634;
+    L = NormalizeDegrees(L);
+    double RA = RadiansToDegrees(std::atan(0.91764 * std::tan(DegreesToRadians(L))));
+    RA = NormalizeDegrees(RA);
+    RA += (std::floor(L / 90.0) * 90.0) - (std::floor(RA / 90.0) * 90.0);
+    RA /= 15.0;
+    const double sinDec = 0.39782 * std::sin(DegreesToRadians(L));
+    const double cosDec = std::cos(std::asin(sinDec));
+    const double cosH = (std::cos(DegreesToRadians(90.833)) -
+        (sinDec * std::sin(DegreesToRadians(latitude)))) /
+        (cosDec * std::cos(DegreesToRadians(latitude)));
+    if (cosH > 1.0 || cosH < -1.0) return false; // Polar day/night.
+    const double H = (sunrise ? 360.0 - RadiansToDegrees(std::acos(cosH))
+                              : RadiansToDegrees(std::acos(cosH))) / 15.0;
+    const double localMeanTime = H + RA - (0.06571 * t) - 6.622;
+    double utcHours = std::fmod(localMeanTime - lngHour, 24.0);
+    if (utcHours < 0.0) utcHours += 24.0;
+    minutesUtc = static_cast<int>(std::round(utcHours * 60.0)) % 1440;
+    return true;
+}
+
+int CalculateMoonPhaseIndex(std::time_t now) {
+    // Meeus-style synodic approximation, 0=new moon ... 7=waning crescent.
+    const double days = (static_cast<double>(now) / 86400.0) - 10957.5;
+    double age = std::fmod(days - 5.0, 29.530588853);
+    if (age < 0.0) age += 29.530588853;
+    return static_cast<int>(std::floor((age / 29.530588853) * 8.0 + 0.5)) % 8;
+}
+
+bool ParseFirstArrayNumber(const char* json, const char* key, int& value) {
+    if (!json || !key) return false;
+    char token[80];
+    std::snprintf(token, sizeof(token), "\"%s\"", key);
+    const char* p = std::strstr(json, token);
+    if (!p || !(p = std::strchr(p, '['))) return false;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
+    if (*p < '0' || *p > '9') return false;
+    value = std::atoi(p);
+    return true;
+}
+
+void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
+    if (!response) return;
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+    if (now == static_cast<std::time_t>(-1) || !gmtime_r(&now, &utc)) return;
+    int sunrise = -1, sunset = -1;
+    if (CalculateSunEventUtc(utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                             lat, lon, true, sunrise) &&
+        CalculateSunEventUtc(utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                             lat, lon, false, sunset)) {
+        aml->MLSSetInt("rtw_sunrise_utc_min", sunrise);
+        aml->MLSSetInt("rtw_sunset_utc_min", sunset);
+        logger->Info("Astronomy: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
+                     sunrise / 60, sunrise % 60, sunset / 60, sunset % 60);
+    } else {
+        logger->Info("Astronomy: sunrise/sunset unavailable at this latitude today (polar conditions).");
+    }
+    const int moon = CalculateMoonPhaseIndex(now);
+    aml->MLSSetInt("rtw_moon_phase", moon);
+    int forecastCode = -1, precipitationChance = -1;
+    if (ParseFirstArrayNumber(response, "weather_code", forecastCode) &&
+        ParseFirstArrayNumber(response, "precipitation_probability_max", precipitationChance)) {
+        aml->MLSSetInt("rtw_forecast_weather_code", forecastCode);
+        aml->MLSSetInt("rtw_forecast_precip_probability", precipitationChance);
+        aml->MLSSetInt("rtw_forecast_timestamp", static_cast<int32_t>(now));
+        logger->Info("Forecast cached: first-day WMO %d, precipitation chance %d%%.",
+                     forecastCode, precipitationChance);
+    }
+    aml->MLSSaveFile();
+}
+
 bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
     const std::time_t now = std::time(nullptr);
     std::tm local{};
@@ -253,13 +348,33 @@ bool FetchWeatherCode(int& code) {
         logger->Error("Invalid weather coordinates. Set Latitude and Longitude in the RealTime World INI.");
         return false;
     }
-    char url[512], response[4096]{};
+    char url[768], response[8192]{};
     std::snprintf(url, sizeof(url),
-        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,precipitation,cloud_cover,wind_speed_10m&timezone=auto",
+        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,precipitation,cloud_cover,wind_speed_10m&daily=weather_code,precipitation_probability_max,sunrise,sunset&forecast_days=1&timezone=auto",
         lat, lon);
     // Network I/O runs only on the dedicated worker, never in the game hook.
-    if (!aml->DownloadFileToData(url, response, sizeof(response))) {
-        logger->Info("Weather refresh failed; keeping the last cached weather.");
+    bool downloaded = aml->DownloadFileToData(url, response, sizeof(response));
+    if (downloaded) UpdateAstronomyAndForecast(response, lat, lon);
+    if (!downloaded) {
+        // Independent no-key fallback provider. wttr.in returns a WMO-like
+        // weatherCode; intensity fields remain conservative when unavailable.
+        char fallbackUrl[256], fallback[4096]{};
+        std::snprintf(fallbackUrl, sizeof(fallbackUrl),
+                      "https://wttr.in/%.4f,%.4f?format=j1", lat, lon);
+        if (aml->DownloadFileToData(fallbackUrl, fallback, sizeof(fallback))) {
+            const char* p = std::strstr(fallback, "\"weatherCode\"");
+            if (p && (p = std::strchr(p, ':'))) {
+                code = std::atoi(p + 1);
+                if (code >= 0 && code <= 99) {
+                    logger->Info("Weather provider fallback: wttr.in.");
+                    g_weatherPrecipitationTenths.store(0);
+                    g_weatherCloudCover.store(50);
+                    g_weatherWindSpeed.store(0);
+                    return true;
+                }
+            }
+        }
+        logger->Info("All weather providers failed; keeping cached weather.");
         return false;
     }
     code = ReadWeatherCode(response);
