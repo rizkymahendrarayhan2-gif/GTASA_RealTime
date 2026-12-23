@@ -26,6 +26,9 @@ std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
 std::atomic<int> g_pendingWeather{-1};
 std::atomic<int> g_lastClockLogStamp{-1};
 std::atomic<int> g_lastWeatherCode{-1};
+std::atomic<int> g_weatherPrecipitationTenths{0};
+std::atomic<int> g_weatherCloudCover{0};
+std::atomic<int> g_weatherWindSpeed{0};
 std::atomic<bool> g_weatherWorkerStarted{false};
 std::atomic<bool> g_weatherRefreshRequested{false};
 std::atomic<int> g_syncMode{0}; // 0=DEVICE, 1=LOCATION_PRESET
@@ -159,19 +162,36 @@ int ReadWeatherCode(const char* json) {
     const char* p = json ? std::strstr(json, "\"weather_code\"") : nullptr;
     if (!p || !(p = std::strchr(p, ':'))) return -1;
     ++p;
-        while (*p == ' ' || *p == '\t') ++p;
+    while (*p == ' ' || *p == '\\t') ++p;
     return (*p >= '0' && *p <= '9') ? std::atoi(p) : -1;
 }
 
-short ToGtaWeather(int code) {
-    if (code == 0) return 5;
-    if (code >= 1 && code <= 3) return 8;
+bool ReadJsonDouble(const char* json, const char* key, double& value) {
+    if (!json || !key) return false;
+    char token[64];
+    std::snprintf(token, sizeof(token), "\"%s\"", key);
+    const char* p = std::strstr(json, token);
+    if (!p || !(p = std::strchr(p, ':'))) return false;
+    ++p;
+    while (*p == ' ' || *p == '\\t') ++p;
+    char* end = nullptr;
+    value = std::strtod(p, &end);
+    return end != p;
+}
+
+// Intensity refinement uses only the weather IDs already verified in this mod.
+short ToGtaWeather(int code, double precipitation, double cloudCover,
+                   double windSpeed) {
     if (code == 45 || code == 48) return 19;
-    if (code >= 51 && code <= 67) return 13;
-    if (code >= 71 && code <= 77) return 8;
-    if (code >= 80 && code <= 82) return 13;
     if (code >= 95 && code <= 99) return 18;
-    return 8;
+    if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82))
+        return (precipitation >= 4.0 || windSpeed >= 45.0) ? 18 : 13;
+    if (code >= 71 && code <= 77) return 8;
+    if (code == 0 && cloudCover < 20.0 && precipitation < 0.1) return 5;
+    if (cloudCover >= 75.0 || precipitation >= 0.1 || windSpeed >= 35.0)
+        return 8;
+    if (code >= 1 && code <= 3) return 8;
+    return 5;
 }
 
 bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
@@ -234,7 +254,7 @@ bool FetchWeatherCode(int& code) {
     }
     char url[512], response[4096]{};
     std::snprintf(url, sizeof(url),
-        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code&timezone=auto",
+        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,precipitation,cloud_cover,wind_speed_10m&daily=sunrise,sunset&forecast_days=1&timezone=auto",
         lat, lon);
     // Network I/O runs only on the dedicated worker, never in the game hook.
     if (!aml->DownloadFileToData(url, response, sizeof(response))) {
@@ -242,6 +262,17 @@ bool FetchWeatherCode(int& code) {
         return false;
     }
     code = ReadWeatherCode(response);
+    double precipitation = 0.0, cloudCover = 0.0, windSpeed = 0.0;
+    ReadJsonDouble(response, "precipitation", precipitation);
+    ReadJsonDouble(response, "cloud_cover", cloudCover);
+    ReadJsonDouble(response, "wind_speed_10m", windSpeed);
+    if (precipitation < 0.0) precipitation = 0.0;
+    if (cloudCover < 0.0) cloudCover = 0.0;
+    if (cloudCover > 100.0) cloudCover = 100.0;
+    if (windSpeed < 0.0) windSpeed = 0.0;
+    g_weatherPrecipitationTenths.store(static_cast<int>(precipitation * 10.0));
+    g_weatherCloudCover.store(static_cast<int>(cloudCover));
+    g_weatherWindSpeed.store(static_cast<int>(windSpeed));
     if (g_syncMode.load() == 1) {
         const char* offset = std::strstr(response, "\"utc_offset_seconds\"");
         if (offset && (offset = std::strchr(offset, ':'))) {
@@ -276,7 +307,7 @@ void WeatherRefreshWorker() {
                 int code = -1;
                 if (FetchWeatherCode(code) && needWeather && g_syncWeather.load()) {
                     const int previous = g_lastWeatherCode.exchange(code);
-                    if (previous < 0 || ToGtaWeather(previous) != ToGtaWeather(code)) {
+                    if (previous < 0 || ToGtaWeather(previous, g_weatherPrecipitationTenths.load() / 10.0, g_weatherCloudCover.load(), g_weatherWindSpeed.load()) != ToGtaWeather(code, g_weatherPrecipitationTenths.load() / 10.0, g_weatherCloudCover.load(), g_weatherWindSpeed.load())) {
                         g_pendingWeather.store(code);
                         logger->Info("Real-world weather changed; new GTA weather queued (code %d).", code);
                     } else {
