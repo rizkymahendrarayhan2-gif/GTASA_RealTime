@@ -633,11 +633,19 @@ bool FetchWeatherCode(int& code) {
             if (p && (p = std::strchr(p, ':'))) {
                 ++p;
                 while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
+                // wttr.in serializes weatherCode as a quoted numeric string.
+                if (*p == '"') ++p;
                 if (*p < '0' || *p > '9') {
                     RTWInfo("Fallback provider returned an invalid weatherCode.");
                     return false;
                 }
-                const int wttrCode = std::atoi(p);
+                char* codeEnd = nullptr;
+                const long parsedCode = std::strtol(p, &codeEnd, 10);
+                if (codeEnd == p || parsedCode < 0 || parsedCode > 999) {
+                    RTWInfo("Fallback provider returned an out-of-range weatherCode.");
+                    return false;
+                }
+                const int wttrCode = static_cast<int>(parsedCode);
                 // Convert wttr.in condition codes to conservative WMO groups.
                 switch (wttrCode) {
                     case 113: code = 0; break;
