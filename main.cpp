@@ -949,9 +949,11 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
     if (!g_enabled || !g_syncWeather) {
         g_pendingWeather.store(-1);
     } else if (setting == ToggleSetting::Enable ||
-               setting == ToggleSetting::SyncWeather) {
-        // Re-enabling weather applies the last cached value immediately.
-        // A fresh online request is made on the next game launch.
+               setting == ToggleSetting::SyncWeather ||
+               setting == ToggleSetting::SyncMode ||
+               setting == ToggleSetting::ActivePreset) {
+        // Restore the cache belonging to the newly selected mode/preset before
+        // the background worker fetches fresh data for that location.
         QueueCachedWeather();
         StartWeatherRefreshWorker();
     }
