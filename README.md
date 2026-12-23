@@ -44,10 +44,11 @@ Name = Preset 3
 Latitude = 0
 Longitude = 0
 ```
-Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset10` section supports a custom `Name`, `Latitude`, and `Longitude`. Preset names appear in the SA Utils selector. Coordinates must be valid and not both zero before selecting a preset. The first two defaults are Jakarta and Tokyo.
+Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset10` section supports a custom `Name`, `Latitude`, and `Longitude`. Preset names appear in the SA Utils selector. Coordinates must be valid and not both zero before selecting a preset. Default preset labels are `Preset 1` through `Preset 10`. For backward-compatible initial coordinates, Preset 1 starts at Jakarta and Preset 2 starts at Tokyo; change their coordinates in the INI if those are not your locations.
 
 ## Compatibility and limitations
-- ARM64 only (`arm64-v8a`), targeting the supplied GTA:SA Android 2.10 ARM64 binary.
+- ARM64 only (`arm64-v8a`), targeting the GTA:SA Android 2.10 ARM64 build used to define the RVAs.
+- Compatibility is not guaranteed for other game revisions, modified `libGTASA.so` binaries, or arbitrary combinations of AML plugins. The fixed game-function RVAs are build-specific; runtime testing on the exact installed APK is required.
 - Requires SA Utils 1.4.0 or newer for the in-game settings tab.
 - Game function RVAs are specific to that exact `libGTASA.so`; other game builds may not be compatible.
 - Weather is checked online at startup and at the selected 5/15/30/60-minute interval while enabled. Failed requests use bounded retry delays (1, 2, 4, 8, then 15 minutes) before returning to the selected refresh interval. If the reported weather changes, it is queued and applied on the game thread. The last successful values are cached and used offline; offline mode cannot detect new real-world changes.
@@ -86,9 +87,12 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Offline values are restored and reported in the AML log. They are informational cache data, not an in-game HUD or lighting overhaul.
 
 
-- Weather request retries use bounded backoff (1, 2, 4, 8, and 15 minutes) after failures, reducing the chance that a temporary outage leaves the plugin waiting for the full configured interval.
+- Weather request retries use bounded backoff (1, 2, 4, 8, and 15 minutes) after failures, reducing the chance that a temporary outage leaves the plugin waiting for the full configured interval. In Location Preset mode, a weather-only fallback does not count as successful timezone synchronization; retries continue until a valid UTC offset is obtained.
 
 ## Reliability audit updates
+- Invalid or non-numeric `wttr.in` fallback weather codes are rejected instead of being interpreted as clear weather.
+- Logger initialization checks that the AML logger interface is available before setting its tag.
+- Standard algorithm utilities are included explicitly rather than relying on transitive SDK includes.
 - Location Preset mode now restores each preset's last successful UTC offset from AML persistent storage while offline. Offsets are stored separately per preset and accepted for up to seven days; older entries are rejected to avoid silently using stale timezone/DST data.
 - Weather requests capture the selected mode and preset before network access. Responses are discarded if the user changes location mode or preset while a request is in flight, preventing weather or timezone data from one location being applied to another.
 - Disabling the plugin or weather synchronization cancels any queued staged-weather transition so an old transition cannot resume unexpectedly when synchronization is enabled again.
