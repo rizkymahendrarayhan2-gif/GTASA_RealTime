@@ -26,7 +26,7 @@ std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
 std::atomic<int> g_pendingWeather{-1};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<bool> g_weatherWorkerStarted{false};
-int g_lastClockKey = -1;
+std::chrono::steady_clock::time_point g_nextClockCorrection{};
 ISAUtils* sautils = nullptr;
 
 enum class ToggleSetting : intptr_t {
@@ -108,18 +108,17 @@ void SyncClock() {
         return;
     }
 
-    // CClock::Update is suppressed while real-time sync is enabled, so GTA
-    // cannot advance its accelerated internal clock between corrections.
-    // Only write the clock when the device's real minute actually changes.
-    const int clockKey = static_cast<int>(day) * 1440
-                       + static_cast<int>(hour) * 60
-                       + static_cast<int>(minute);
-    if (clockKey == g_lastClockKey) return;
+    // GTA scripts can overwrite the hour during Wanted/Busted respawn flows
+    // without changing the real minute. Re-assert the device clock once per
+    // second so those scripted time jumps are corrected promptly.
+    // CClock::Update remains suppressed while sync is active.
+    const auto steadyNow = std::chrono::steady_clock::now();
+    if (steadyNow < g_nextClockCorrection) return;
+    g_nextClockCorrection = steadyNow + std::chrono::seconds(1);
 
     using Fn = void (*)(uint8_t, uint8_t, uint8_t);
     auto setClock = reinterpret_cast<Fn>(g_game + kSetGameClockRva);
     setClock(hour, minute, day);
-    g_lastClockKey = clockKey;
     logger->Info("Clock synchronized from Android local time: %02u:%02u (day %u).",
                  hour, minute, day);
 #else
@@ -225,7 +224,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         case ToggleSetting::SyncClock:
             g_syncClock = enabled;
             aml->MLSSetInt("RTWSyncClock", g_syncClock ? 1 : 0);
-            g_lastClockKey = -1;
+            g_nextClockCorrection = std::chrono::steady_clock::time_point{};
             break;
         case ToggleSetting::SyncWeather:
             g_syncWeather = enabled;
