@@ -738,10 +738,12 @@ void UpdateWeatherTransition() {
     if (next == target) {
         const int wmoCode = g_weatherTransitionWmoCode.exchange(-1);
         if (wmoCode >= 0 && wmoCode <= 99) {
-            aml->MLSSetInt("cached_weather_code", wmoCode);
-            aml->MLSSetInt("cached_weather_timestamp",
-                static_cast<int32_t>(std::time(nullptr)));
-            aml->MLSSaveFile();
+            if (g_syncMode.load() == 0) {
+                aml->MLSSetInt("cached_weather_code", wmoCode);
+                aml->MLSSetInt("cached_weather_timestamp",
+                    static_cast<int32_t>(std::time(nullptr)));
+                aml->MLSSaveFile();
+            }
         }
         g_weatherTransitionTarget.store(-1);
         g_weatherTransitionNext.store(-1);
@@ -839,10 +841,12 @@ DECL_HOOKv(ClockUpdate) {
                 g_lastGtaWeather.store(mappedWeather);
                 g_weatherTransitionTarget.store(-1);
                 g_weatherTransitionNext.store(-1);
-                aml->MLSSetInt("cached_weather_code", code);
-                aml->MLSSetInt("cached_weather_timestamp",
-                    static_cast<int32_t>(std::time(nullptr)));
-                aml->MLSSaveFile();
+                if (g_syncMode.load() == 0) {
+                    aml->MLSSetInt("cached_weather_code", code);
+                    aml->MLSSetInt("cached_weather_timestamp",
+                        static_cast<int32_t>(std::time(nullptr)));
+                    aml->MLSSaveFile();
+                }
                 RTWInfo("Weather applied immediately from initial/offline cache (WMO %d).", code);
             } else {
                 RTWError("Cached WMO code %d has no verified GTA weather mapping; skipped.", code);
