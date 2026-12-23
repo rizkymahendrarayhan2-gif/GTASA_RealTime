@@ -167,20 +167,20 @@ void ValidateAndRecoverConfig() {
     const char* mode = cfg->GetString("SyncMode", "DEVICE", kSettings);
     if (!mode || (std::strcmp(mode, "DEVICE") != 0 &&
                   std::strcmp(mode, "LOCATION_PRESET") != 0)) {
-        logger->Error("Invalid SyncMode in INI; recovering to DEVICE.");
+        RTWError("Invalid SyncMode in INI; recovering to DEVICE.");
         SaveConfigString("SyncMode", "DEVICE", kSettings);
         g_syncMode.store(0);
     }
     const int preset = cfg->GetInt("ActivePreset", 1, kSettings);
     if (preset < 1 || preset > 10) {
-        logger->Error("ActivePreset is outside 1..10; recovering to preset 1.");
+        RTWError("ActivePreset is outside 1..10; recovering to preset 1.");
         SaveConfigInt("ActivePreset", 1, kSettings);
         g_activePreset.store(1);
     }
     for (int i = 1; i <= 10; ++i) {
         double lat = 0.0, lon = 0.0;
         if (!GetPresetCoordinates(i, lat, lon))
-            logger->Info("Preset %d has invalid or empty coordinates; it will not be used until corrected.", i);
+            RTWInfo("Preset %d has invalid or empty coordinates; it will not be used until corrected.", i);
     }
 }
 
@@ -214,12 +214,12 @@ bool RestorePresetTimezone(int preset) {
     const std::time_t now = std::time(nullptr);
     if (now < timestamp || static_cast<long long>(now) - timestamp > 7LL * 86400LL) {
         g_presetTimezoneReady.store(false);
-        logger->Info("Preset %d timezone cache is missing or older than 7 days.", preset);
+        RTWInfo("Preset %d timezone cache is missing or older than 7 days.", preset);
         return false;
     }
     g_presetUtcOffset.store(offset);
     g_presetTimezoneReady.store(true);
-    logger->Info("Preset %d timezone restored from cache (UTC offset %d seconds).",
+    RTWInfo("Preset %d timezone restored from cache (UTC offset %d seconds).",
                  preset, offset);
     return true;
 }
@@ -400,10 +400,10 @@ void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
                              lat, lon, false, sunset)) {
         aml->MLSSetInt("rtw_sunrise_utc_min", sunrise);
         aml->MLSSetInt("rtw_sunset_utc_min", sunset);
-        logger->Info("Astronomy: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
+        RTWInfo("Astronomy: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
                      sunrise / 60, sunrise % 60, sunset / 60, sunset % 60);
     } else {
-        logger->Info("Astronomy: sunrise/sunset unavailable at this latitude today (polar conditions).");
+        RTWInfo("Astronomy: sunrise/sunset unavailable at this latitude today (polar conditions).");
     }
     const int moon = CalculateMoonPhaseIndex(now);
     const double moonAge = CalculateMoonAgeDays(now), moonLight = CalculateMoonIllumination(now);
@@ -453,7 +453,7 @@ void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
             if (localMinute >= 0) aml->MLSSetInt("rtw_sunset_local_min", localMinute);
         }
         aml->MLSSetInt("rtw_forecast_timestamp", static_cast<int32_t>(now));
-        logger->Info("Forecast cached: WMO %d, rain chance %d%%.", forecastCode, precipitationChance);
+        RTWInfo("Forecast cached: WMO %d, rain chance %d%%.", forecastCode, precipitationChance);
     }
     aml->MLSSaveFile();
 }
@@ -485,7 +485,7 @@ void SyncClock() {
 
     uint8_t hour = 0, minute = 0, day = 1;
     if (!GetAndroidLocalClock(hour, minute, day)) {
-        logger->Error("Could not read local time from Android Calendar.");
+        RTWError("Could not read local time from Android Calendar.");
         return;
     }
 
@@ -502,10 +502,10 @@ void SyncClock() {
     const int clockStamp = static_cast<int>(day) * 1440 +
                            static_cast<int>(hour) * 60 + static_cast<int>(minute);
     if (g_lastClockLogStamp.exchange(clockStamp) != clockStamp) {
-        logger->Info("Clock synchronized: %02u:%02u (day %u).", hour, minute, day);
+        RTWInfo("Clock synchronized: %02u:%02u (day %u).", hour, minute, day);
     }
 #else
-    if (g_syncClock) logger->Info("ARM32 clock sync skipped: function RVA is not verified.");
+    if (g_syncClock) RTWInfo("ARM32 clock sync skipped: function RVA is not verified.");
 #endif
 }
 
@@ -519,7 +519,7 @@ bool FetchWeatherCode(int& code) {
         ? GetDeviceCoordinates(lat, lon)
         : GetPresetCoordinates(requestPreset, lat, lon);
     if (!coordinatesValid) {
-        logger->Error("Invalid weather coordinates. Set Latitude and Longitude in the RealTime World INI.");
+        RTWError("Invalid weather coordinates. Set Latitude and Longitude in the RealTime World INI.");
         return false;
     }
     char url[768], response[8192]{};
@@ -536,7 +536,7 @@ bool FetchWeatherCode(int& code) {
                       "https://wttr.in/%.4f,%.4f?format=j1", lat, lon);
         if (aml->DownloadFileToData(fallbackUrl, fallback, sizeof(fallback))) {
             if (requestGeneration != g_locationConfigGeneration.load()) {
-                logger->Info("Discarding fallback weather response for an outdated location preset.");
+                RTWInfo("Discarding fallback weather response for an outdated location preset.");
                 return false;
             }
             const char* p = std::strstr(fallback, "\"weatherCode\"");
@@ -560,7 +560,7 @@ bool FetchWeatherCode(int& code) {
                     default: code = -1; break;
                 }
                 if (code >= 0 && code <= 99) {
-                    logger->Info("Weather provider fallback: wttr.in.");
+                    RTWInfo("Weather provider fallback: wttr.in.");
                     g_weatherPrecipitationTenths.store(0);
                     g_weatherCloudCover.store(50);
                     g_weatherWindSpeed.store(0);
@@ -569,11 +569,11 @@ bool FetchWeatherCode(int& code) {
                 }
             }
         }
-        logger->Info("All weather providers failed; keeping cached weather.");
+        RTWInfo("All weather providers failed; keeping cached weather.");
         return false;
     }
     if (requestGeneration != g_locationConfigGeneration.load()) {
-        logger->Info("Discarding weather response for an outdated location or sync mode.");
+        RTWInfo("Discarding weather response for an outdated location or sync mode.");
         return false;
     }
     UpdateAstronomyAndForecast(response, lat, lon);
@@ -607,7 +607,7 @@ bool FetchWeatherCode(int& code) {
         }
     }
     if (code < 0) {
-        logger->Info("Weather response could not be parsed; keeping the last cached weather.");
+        RTWInfo("Weather response could not be parsed; keeping the last cached weather.");
         return false;
     }
     return true;
@@ -621,7 +621,7 @@ void BeginWeatherTransition(int weatherCode);
 void WeatherRefreshWorker() {
     int secondsUntilRefresh = 0; // Fetch once immediately after startup.
     int consecutiveFailures = 0;
-    logger->Info("Weather auto-refresh worker started.");
+    RTWInfo("Weather auto-refresh worker started.");
     for (;;) {
         const bool requested = g_weatherRefreshRequested.exchange(false);
         if (requested || secondsUntilRefresh <= 0) {
@@ -643,10 +643,10 @@ void WeatherRefreshWorker() {
                         RTWError("Refusing unsupported WMO code %d.",code);
                     } else if (g_lastGtaWeather.load() != mappedWeather) {
                         BeginWeatherTransition(code);
-                        logger->Info("Weather conditions changed; staged GTA weather %d queued (WMO %d).",
+                        RTWInfo("Weather conditions changed; staged GTA weather %d queued (WMO %d).",
                                      mappedWeather, code);
                     } else {
-                        logger->Info("Mapped GTA weather unchanged; no in-game update needed.");
+                        RTWInfo("Mapped GTA weather unchanged; no in-game update needed.");
                     }
                 }
             }
@@ -661,7 +661,7 @@ void WeatherRefreshWorker() {
                 const int retryIndex = consecutiveFailures <= 5
                     ? consecutiveFailures - 1 : 4;
                 secondsUntilRefresh = retryDelays[retryIndex];
-                logger->Info("Weather fetch failed; retry scheduled in %d seconds (failure %d).",
+                RTWInfo("Weather fetch failed; retry scheduled in %d seconds (failure %d).",
                              secondsUntilRefresh, consecutiveFailures);
             } else {
                 if (fetchSucceeded) consecutiveFailures = 0;
@@ -717,7 +717,7 @@ void BeginWeatherTransition(int weatherCode) {
     g_weatherTransitionNext.store(
         NextWeatherTransitionStep(g_lastGtaWeather.load(), target));
     g_weatherTransitionLastMs.store(0);
-    logger->Info("Staged weather transition started: GTA weather %d -> %d.",
+    RTWInfo("Staged weather transition started: GTA weather %d -> %d.",
                  g_lastGtaWeather.load(), target);
 }
 
@@ -745,7 +745,7 @@ void UpdateWeatherTransition() {
         }
         g_weatherTransitionTarget.store(-1);
         g_weatherTransitionNext.store(-1);
-        logger->Info("Staged weather transition completed at GTA weather %d.", target);
+        RTWInfo("Staged weather transition completed at GTA weather %d.", target);
     } else {
         g_weatherTransitionNext.store(NextWeatherTransitionStep(next, target));
     }
@@ -761,10 +761,10 @@ void RestoreOfflineForecastAndAstronomy() {
         const std::time_t now = std::time(nullptr);
         const long long age = timestamp > 0 && now >= timestamp
             ? static_cast<long long>(now) - timestamp : -1;
-        logger->Info("Offline forecast restored: WMO %d, precipitation chance %d%%, age %lld hours.",
+        RTWInfo("Offline forecast restored: WMO %d, precipitation chance %d%%, age %lld hours.",
                      code, chance, age >= 0 ? age / 3600 : -1LL);
     } else {
-        logger->Info("No valid offline forecast cache is available yet.");
+        RTWInfo("No valid offline forecast cache is available yet.");
     }
     int32_t sunrise = -1, sunset = -1, moon = -1;
     const bool hasSunrise = aml->MLSGetInt("rtw_sunrise_utc_min", &sunrise);
@@ -772,10 +772,10 @@ void RestoreOfflineForecastAndAstronomy() {
     const bool hasMoon = aml->MLSGetInt("rtw_moon_phase", &moon);
     if (hasSunrise && hasSunset && sunrise >= 0 && sunrise < 1440 &&
         sunset >= 0 && sunset < 1440)
-        logger->Info("Offline solar data restored: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
+        RTWInfo("Offline solar data restored: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
                      sunrise / 60, sunrise % 60, sunset / 60, sunset % 60);
     if (hasMoon && moon >= 0 && moon <= 7)
-        logger->Info("Offline moon phase restored (index %d of 8).", moon);
+        RTWInfo("Offline moon phase restored (index %d of 8).", moon);
 
     int32_t tempMax = 0, tempMin = 0, rainChance = -1, uvMax = -1;
     const bool hasMax = aml->MLSGetInt("rtw_forecast_temp_max_tenths", &tempMax);
@@ -784,31 +784,31 @@ void RestoreOfflineForecastAndAstronomy() {
     aml->MLSGetInt("rtw_forecast_uv_max_tenths", &uvMax);
     if (hasMax && hasMin && tempMax >= -1000 && tempMax <= 700 &&
         tempMin >= -1000 && tempMin <= 700)
-        logger->Info("Offline forecast temperatures restored: max %.1f C, min %.1f C.",
+        RTWInfo("Offline forecast temperatures restored: max %.1f C, min %.1f C.",
                      tempMax / 10.0, tempMin / 10.0);
     if (rainChance >= 0 && rainChance <= 100)
-        logger->Info("Offline precipitation probability restored: %d%%.", rainChance);
+        RTWInfo("Offline precipitation probability restored: %d%%.", rainChance);
     if (uvMax >= 0 && uvMax <= 200)
-        logger->Info("Offline daily maximum UV index restored: %.1f.", uvMax / 10.0);
+        RTWInfo("Offline daily maximum UV index restored: %.1f.", uvMax / 10.0);
 
     int32_t localSunrise = -1, localSunset = -1;
     if (aml->MLSGetInt("rtw_sunrise_local_min", &localSunrise) &&
         aml->MLSGetInt("rtw_sunset_local_min", &localSunset) &&
         localSunrise >= 0 && localSunrise < 1440 &&
         localSunset >= 0 && localSunset < 1440)
-        logger->Info("Offline local solar times restored: sunrise %02d:%02d, sunset %02d:%02d.",
+        RTWInfo("Offline local solar times restored: sunrise %02d:%02d, sunset %02d:%02d.",
                      localSunrise / 60, localSunrise % 60,
                      localSunset / 60, localSunset % 60);
 
     int32_t currentTemp = 0, feelsLike = 0, humidity = -1, pressure = 0;
     if (aml->MLSGetInt("rtw_current_temp_tenths", &currentTemp))
-        logger->Info("Offline current temperature restored: %.1f C.", currentTemp / 10.0);
+        RTWInfo("Offline current temperature restored: %.1f C.", currentTemp / 10.0);
     if (aml->MLSGetInt("rtw_current_apparent_tenths", &feelsLike))
-        logger->Info("Offline apparent temperature restored: %.1f C.", feelsLike / 10.0);
+        RTWInfo("Offline apparent temperature restored: %.1f C.", feelsLike / 10.0);
     if (aml->MLSGetInt("rtw_current_humidity", &humidity) && humidity >= 0 && humidity <= 100)
-        logger->Info("Offline relative humidity restored: %d%%.", humidity);
+        RTWInfo("Offline relative humidity restored: %d%%.", humidity);
     if (aml->MLSGetInt("rtw_current_pressure_tenths", &pressure) && pressure > 0)
-        logger->Info("Offline sea-level pressure restored: %.1f hPa.", pressure / 10.0);
+        RTWInfo("Offline sea-level pressure restored: %.1f hPa.", pressure / 10.0);
 }
 
 void StartWeatherRefreshWorker() {
@@ -842,7 +842,7 @@ DECL_HOOKv(ClockUpdate) {
             aml->MLSSetInt("cached_weather_timestamp",
                 static_cast<int32_t>(std::time(nullptr)));
             aml->MLSSaveFile();
-            logger->Info("Weather applied immediately from initial/offline cache (WMO %d).", code);
+            RTWInfo("Weather applied immediately from initial/offline cache (WMO %d).", code);
         }
         UpdateWeatherTransition();
     }
@@ -960,17 +960,17 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
 
 ON_MOD_LOAD() {
     logger->SetTag("RealTime World");
-    if (!aml) logger->Error("AML interface unavailable.");
+    if (!aml) RTWError("AML interface unavailable.");
 }
 
 extern "C" void OnAllModsLoaded() {
     logger->SetTag("RealTime World");
     InitFileLog();
     RTWInfo("File diagnostics initialized: %s",g_fileLogPath[0]?g_fileLogPath:"unavailable");
-    if (!aml) { logger->Error("AML interface unavailable."); return; }
+    if (!aml) { RTWError("AML interface unavailable."); return; }
 
     g_game = aml->GetLib("libGTASA.so");
-    if (!g_game) { logger->Error("libGTASA.so not found."); return; }
+    if (!g_game) { RTWError("libGTASA.so not found."); return; }
 
     g_enabled = cfg ? cfg->GetBool("Enabled", true, kSettings) : true;
     g_syncClock = cfg ? cfg->GetBool("SyncClock", true, kSettings) : true;
@@ -989,7 +989,7 @@ extern "C" void OnAllModsLoaded() {
         int refreshMinutes = cfg->GetInt("WeatherRefreshIntervalMinutes", 15, kSettings);
         if (refreshMinutes != 5 && refreshMinutes != 15 &&
             refreshMinutes != 30 && refreshMinutes != 60) {
-            logger->Error("Invalid weather refresh interval; recovering to 15 minutes.");
+            RTWError("Invalid weather refresh interval; recovering to 15 minutes.");
             refreshMinutes = 15;
             SaveConfigInt("WeatherRefreshIntervalMinutes", refreshMinutes, kSettings);
         }
@@ -1043,9 +1043,9 @@ extern "C" void OnAllModsLoaded() {
         sautils->AddClickableItem(tab, "Weather Refresh Interval", refreshIndex,
             0, 3, kRefreshIntervals, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::RefreshInterval)));
-        logger->Info("SA Utils settings tab registered.");
+        RTWInfo("SA Utils settings tab registered.");
     } else {
-        logger->Error("SA Utils interface unavailable; in-game toggles were not registered.");
+        RTWError("SA Utils interface unavailable; in-game toggles were not registered.");
     }
 
     RestoreOfflineForecastAndAstronomy();
@@ -1059,19 +1059,19 @@ extern "C" void OnAllModsLoaded() {
 
     HOOK(ClockUpdate, g_game + kClockUpdateRva);
     if (g_enabled && g_syncClock) SyncClock();
-    logger->Info("Diagnostics: mode=%s, active preset=%d, enabled=%d, sync-time=%d, sync-weather=%d.",
+    RTWInfo("Diagnostics: mode=%s, active preset=%d, enabled=%d, sync-time=%d, sync-weather=%d.",
         g_syncMode.load() == 1 ? "LOCATION_PRESET" : "DEVICE",
         g_activePreset.load(), g_enabled.load() ? 1 : 0,
         g_syncClock.load() ? 1 : 0, g_syncWeather.load() ? 1 : 0);
     double diagLat = 0.0, diagLon = 0.0;
     if (g_syncMode.load() == 1) {
         if (GetPresetCoordinates(g_activePreset.load(), diagLat, diagLon))
-            logger->Info("Active preset coordinates valid: %.5f, %.5f.", diagLat, diagLon);
+            RTWInfo("Active preset coordinates valid: %.5f, %.5f.", diagLat, diagLon);
         else
-            logger->Error("Active preset coordinates are invalid; sync is waiting for valid coordinates.");
+            RTWError("Active preset coordinates are invalid; sync is waiting for valid coordinates.");
     }
-    logger->Info("Loaded. Toggle controls are available in Settings > RealTime World.");
+    RTWInfo("Loaded. Toggle controls are available in Settings > RealTime World.");
 #else
-    logger->Error("This build only supports the verified ARM64 game binary.");
+    RTWError("This build only supports the verified ARM64 game binary.");
 #endif
 }
