@@ -68,26 +68,37 @@ void InitFileLog(bool enabled) {
     std::lock_guard<std::mutex> lock(g_fileLogMutex);
     g_fileLogPath[0] = '\0';
     g_fileLogEnabled.store(enabled);
-    if (!enabled) return;
-    if (!aml) return;
+    if (!enabled || !aml) return;
 
-    // Standard Android app-scoped files directory. This may be inaccessible
-    // to file managers, but the app itself can normally write here.
-    if (TryInitFileLogAt(aml->GetAndroidDataPath(), "Android/data")) return;
-
-    // Unprotected GTA APKs relocate their game data outside Android/data.
-    // AML's internal path supplies the shared-storage root (/storage/emulated/0).
+    // Unprotected builds keep the game's writable data tree outside Android/.
+    // Prefer it only when the game's package directory already exists; do not
+    // create an Android_unprotected tree on ordinary installations.
     const char* internal = aml->GetInternalPath();
+    char unprotectedBase[512]{};
+    bool hasUnprotectedRoot = false;
     if (internal && internal[0]) {
-        char base[512]{};
         const size_t n = std::strlen(internal);
-        std::snprintf(base, sizeof(base), "%s%sAndroid_unprotected/data/com.rockstargames.gtasa/files",
+        std::snprintf(unprotectedBase, sizeof(unprotectedBase),
+                      "%s%sAndroid_unprotected/data/com.rockstargames.gtasa",
                       internal, (n && internal[n - 1] == '/') ? "" : "/");
-        if (TryInitFileLogAt(base, "Android_unprotected")) return;
+        struct stat st{};
+        hasUnprotectedRoot = stat(unprotectedBase, &st) == 0 && S_ISDIR(st.st_mode);
+    }
+    if (hasUnprotectedRoot) {
+        char filesBase[544]{};
+        std::snprintf(filesBase, sizeof(filesBase), "%s/files", unprotectedBase);
+        if (TryInitFileLogAt(filesBase, "Android_unprotected")) return;
     }
 
-    // Last-resort private app storage; this is writable even when shared
-    // storage paths are unavailable, but may not be visible in file managers.
+    // Standard app-scoped Android/data location.
+    if (TryInitFileLogAt(aml->GetAndroidDataPath(), "Android/data")) return;
+
+    // If the unprotected package directory exists but files/ was not present
+    // or could not be used, try the package root itself as a visible fallback.
+    if (hasUnprotectedRoot &&
+        TryInitFileLogAt(unprotectedBase, "Android_unprotected package root")) return;
+
+    // Last-resort private app storage; this may not be visible in file managers.
     TryInitFileLogAt(aml->GetDataPath(), "private app storage");
 }
 
