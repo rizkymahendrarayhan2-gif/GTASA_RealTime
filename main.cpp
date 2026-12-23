@@ -26,7 +26,6 @@ std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
 std::atomic<int> g_pendingWeather{-1};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<bool> g_weatherWorkerStarted{false};
-std::chrono::steady_clock::time_point g_nextClockCorrection{};
 ISAUtils* sautils = nullptr;
 
 enum class ToggleSetting : intptr_t {
@@ -109,13 +108,12 @@ void SyncClock() {
     }
 
     // GTA scripts can overwrite the hour during Wanted/Busted respawn flows
-    // without changing the real minute. Re-assert the device clock once per
-    // second so those scripted time jumps are corrected promptly.
-    // CClock::Update remains suppressed while sync is active.
-    const auto steadyNow = std::chrono::steady_clock::now();
-    if (steadyNow < g_nextClockCorrection) return;
-    g_nextClockCorrection = steadyNow + std::chrono::seconds(1);
-
+    // without changing the real minute. Re-assert the device clock on EVERY
+    // CClock::Update hook invocation. A one-second throttle still allowed a
+    // scripted time jump to remain visible for up to a second and could miss
+    // rapid reset sequences. This hook runs on the game thread; no I/O occurs
+    // here. The original accelerated clock update stays suppressed while sync
+    // is enabled, so GTA cannot advance the clock independently.
     using Fn = void (*)(uint8_t, uint8_t, uint8_t);
     auto setClock = reinterpret_cast<Fn>(g_game + kSetGameClockRva);
     setClock(hour, minute, day);
@@ -224,7 +222,6 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         case ToggleSetting::SyncClock:
             g_syncClock = enabled;
             aml->MLSSetInt("RTWSyncClock", g_syncClock ? 1 : 0);
-            g_nextClockCorrection = std::chrono::steady_clock::time_point{};
             break;
         case ToggleSetting::SyncWeather:
             g_syncWeather = enabled;
