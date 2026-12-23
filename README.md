@@ -92,3 +92,12 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Location Preset mode now restores each preset's last successful UTC offset from AML persistent storage while offline. Offsets are stored separately per preset and accepted for up to seven days; older entries are rejected to avoid silently using stale timezone/DST data.
 - Weather requests capture the selected mode and preset before network access. Responses are discarded if the user changes location mode or preset while a request is in flight, preventing weather or timezone data from one location being applied to another.
 - Disabling the plugin or weather synchronization cancels any queued staged-weather transition so an old transition cannot resume unexpectedly when synchronization is enabled again.
+
+
+## Per-preset weather cache and file diagnostics
+- Location Preset mode stores the last successful WMO weather code and its precipitation, cloud-cover, wind and timestamp values separately for each of the 10 presets. Switching presets therefore cannot reuse another preset's weather cache.
+- Device mode continues to use its existing shared cache. A preset with no saved weather data waits for a successful fetch instead of borrowing data from a different location.
+- All plugin INFO and ERROR diagnostics are also written to `realtimeworld.log` under the app-scoped Android data directory: `Android/data/com.rockstargames.gtasa/files/RealTimeWorld/realtimeworld.log`. The directory is created by the plugin and does not require broad storage permission.
+- Weather mapping now handles drizzle separately from heavier rain, retains conservative snow fallback, reserves thunderstorm states for WMO thunderstorm codes, and rejects unknown WMO values rather than treating them as clear weather.
+- Moon diagnostics now store approximate lunar age (days) and illumination percentage alongside the eight-phase index. These are informational calculations; they do not alter GTA's moon or lighting visuals.
+- The lunar values use a mean synodic-month approximation and are not a precision astronomical ephemeris.
