@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
+#include <mutex>
+#include <sys/stat.h>
 #include <thread>
 
 MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.1, GTASA RealTime)
@@ -21,6 +24,31 @@ BEGIN_DEPLIST()
 END_DEPLIST()
 
 namespace {
+std::mutex g_fileLogMutex;
+char g_fileLogPath[512] = {};
+void InitFileLog() {
+    if (!aml) return;
+    const char* base = aml->GetAndroidDataPath();
+    if (!base || !base[0]) base = aml->GetDataPath();
+    if (!base || !base[0]) return;
+    char dir[448]; std::snprintf(dir,sizeof(dir),"%s/RealTimeWorld",base);
+    mkdir(dir,0700);
+    std::snprintf(g_fileLogPath,sizeof(g_fileLogPath),"%s/realtimeworld.log",dir);
+    FILE* f=std::fopen(g_fileLogPath,"a");
+    if(f){std::fprintf(f,"\n--- RealTime World session started ---\n");std::fclose(f);}
+}
+void RTWWriteLog(const char* level,const char* fmt,va_list args){
+    char msg[1024]{}; std::vsnprintf(msg,sizeof(msg),fmt,args);
+    if(logger){if(std::strcmp(level,"ERROR")==0)logger->Error("%s",msg);else logger->Info("%s",msg);}
+    std::lock_guard<std::mutex> lock(g_fileLogMutex);
+    if(!g_fileLogPath[0])return;
+    FILE* f=std::fopen(g_fileLogPath,"a"); if(!f)return;
+    std::time_t now=std::time(nullptr);std::tm tmv{};char stamp[32]="time-unavailable";
+    if(now!=(std::time_t)-1&&localtime_r(&now,&tmv))std::strftime(stamp,sizeof(stamp),"%Y-%m-%d %H:%M:%S",&tmv);
+    std::fprintf(f,"[%s] [%s] %s\n",stamp,level,msg);std::fclose(f);
+}
+void RTWInfo(const char* fmt,...){va_list a;va_start(a,fmt);RTWWriteLog("INFO",fmt,a);va_end(a);}
+void RTWError(const char* fmt,...){va_list a;va_start(a,fmt);RTWWriteLog("ERROR",fmt,a);va_end(a);}
 constexpr const char* kSettings = "Settings";
 uintptr_t g_game = 0;
 std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
@@ -93,6 +121,26 @@ bool ValidCoordinates(double lat, double lon) {
 }
 
 bool GetPresetCoordinates(int preset, double& lat, double& lon);
+void SavePresetWeatherCache(int p,int code,int precip,int cloud,int wind){
+ if(!aml||p<1||p>10||code<0||code>99)return;char k[80];
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);aml->MLSSetInt(k,code);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);aml->MLSSetInt(k,precip);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);aml->MLSSetInt(k,cloud);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);aml->MLSSetInt(k,wind);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_timestamp_%d",p);aml->MLSSetInt(k,static_cast<int32_t>(std::time(nullptr)));
+ aml->MLSSaveFile();RTWInfo("Saved weather cache for preset %d (WMO %d).",p,code);
+}
+bool LoadPresetWeatherCache(int p,int& code,int& precip,int& cloud,int& wind,long long& age){
+ if(!aml||p<1||p>10)return false;char k[80];int32_t v=0,ts=0;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);if(!aml->MLSGetInt(k,&v)||v<0||v>99)return false;code=v;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);precip=aml->MLSGetInt(k,&v)?std::max(0,std::min(10000,(int)v)):0;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);cloud=aml->MLSGetInt(k,&v)?std::max(0,std::min(100,(int)v)):50;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);wind=aml->MLSGetInt(k,&v)?std::max(0,std::min(1000,(int)v)):0;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_timestamp_%d",p);
+ const bool has=aml->MLSGetInt(k,&ts)&&ts>0;const std::time_t now=std::time(nullptr);
+ age=has&&now>=ts?(long long)now-ts:-1;return true;
+}
+
 
 void SaveConfigString(const char* key, const char* value, const char* section) {
     if (!cfg) return;
@@ -217,18 +265,16 @@ bool ReadJsonDouble(const char* json, const char* key, double& value) {
 }
 
 // Intensity refinement uses only the weather IDs already verified in this mod.
-short ToGtaWeather(int code, double precipitation, double cloudCover,
-                   double windSpeed) {
-    if (code == 45 || code == 48) return 19;
-    if (code >= 95 && code <= 99) return 18;
-    if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82))
-        return 13; // Heavy rain or wind alone is not evidence of thunder.
-    if (code >= 71 && code <= 77) return 8;
-    if (code == 0 && cloudCover < 20.0 && precipitation < 0.1) return 5;
-    if (cloudCover >= 75.0 || precipitation >= 0.1 || windSpeed >= 35.0)
-        return 8;
-    if (code >= 1 && code <= 3) return 8;
-    return 5;
+short ToGtaWeather(int code,double precipitation,double cloudCover,double windSpeed){
+    (void)windSpeed;
+    if(code==45||code==48)return 19;
+    if(code==95||code==96||code==99)return 18;
+    if(code==51||code==53)return precipitation>=0.5?13:8;
+    if(code==55||code==56||code==57||(code>=61&&code<=67)||(code>=80&&code<=82))return 13;
+    if(code==0)return (cloudCover>=75.0||precipitation>=0.1)?8:5;
+    if(code==1||code==2||code==3)return 8;
+    if(code==71||code==73||code==75||code==77||code==85||code==86)return 8;
+    return -1;
 }
 
 
@@ -273,12 +319,16 @@ bool CalculateSunEventUtc(int year, int month, int day, double latitude,
     return true;
 }
 
-int CalculateMoonPhaseIndex(std::time_t now) {
-    // Meeus-style synodic approximation, 0=new moon ... 7=waning crescent.
-    const double days = (static_cast<double>(now) / 86400.0) - 10957.5;
-    double age = std::fmod(days - 5.0, 29.530588853);
-    if (age < 0.0) age += 29.530588853;
-    return static_cast<int>(std::floor((age / 29.530588853) * 8.0 + 0.5)) % 8;
+double CalculateMoonAgeDays(std::time_t now){
+    constexpr double synodic=29.530588853,reference=947182440.0;
+    double age=std::fmod((static_cast<double>(now)-reference)/86400.0,synodic);
+    return age<0.0?age+synodic:age;
+}
+int CalculateMoonPhaseIndex(std::time_t now){
+    return static_cast<int>(std::floor(CalculateMoonAgeDays(now)/29.530588853*8.0+0.5))%8;
+}
+double CalculateMoonIllumination(std::time_t now){
+    return (1.0-std::cos(6.283185307179586*CalculateMoonAgeDays(now)/29.530588853))*50.0;
 }
 
 bool ParseFirstArrayNumber(const char* json, const char* key, int& value) {
@@ -356,7 +406,12 @@ void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
         logger->Info("Astronomy: sunrise/sunset unavailable at this latitude today (polar conditions).");
     }
     const int moon = CalculateMoonPhaseIndex(now);
+    const double moonAge = CalculateMoonAgeDays(now), moonLight = CalculateMoonIllumination(now);
     aml->MLSSetInt("rtw_moon_phase", moon);
+    aml->MLSSetInt("rtw_moon_age_tenths", static_cast<int32_t>(std::lround(moonAge*10.0)));
+    aml->MLSSetInt("rtw_moon_illumination", static_cast<int32_t>(std::lround(moonLight)));
+    aml->MLSSetInt("rtw_moon_timestamp", static_cast<int32_t>(now));
+    RTWInfo("Moon data: phase=%d/8, age=%.1f days, illumination=%.0f%% (approximate).",moon,moonAge,moonLight);
     // Current-condition telemetry is stored as scaled integers to keep MLS portable.
     double currentValue = 0.0;
     if (ReadJsonDouble(response, "temperature_2m", currentValue))
@@ -509,6 +564,7 @@ bool FetchWeatherCode(int& code) {
                     g_weatherPrecipitationTenths.store(0);
                     g_weatherCloudCover.store(50);
                     g_weatherWindSpeed.store(0);
+                    if(requestMode==1)SavePresetWeatherCache(requestPreset,code,0,50,0);
                     return true;
                 }
             }
@@ -583,7 +639,9 @@ void WeatherRefreshWorker() {
                     const short mappedWeather = ToGtaWeather(
                         code, g_weatherPrecipitationTenths.load() / 10.0,
                         g_weatherCloudCover.load(), g_weatherWindSpeed.load());
-                    if (g_lastGtaWeather.load() != mappedWeather) {
+                    if (mappedWeather < 0) {
+                        RTWError("Refusing unsupported WMO code %d.",code);
+                    } else if (g_lastGtaWeather.load() != mappedWeather) {
                         BeginWeatherTransition(code);
                         logger->Info("Weather conditions changed; staged GTA weather %d queued (WMO %d).",
                                      mappedWeather, code);
@@ -791,29 +849,22 @@ DECL_HOOKv(ClockUpdate) {
 #endif
 }
 
-void QueueCachedWeather() {
-    if (!aml || !g_enabled || !g_syncWeather) return;
-    int32_t cached = -1;
-    if (aml->MLSGetInt("cached_weather_code", &cached) && cached >= 0 && cached <= 99) {
-        int32_t cachedAt = 0;
-        const bool hasTimestamp = aml->MLSGetInt("cached_weather_timestamp", &cachedAt);
-        const std::time_t now = std::time(nullptr);
-        const long long ageSeconds = hasTimestamp && cachedAt > 0 && now >= cachedAt
-            ? static_cast<long long>(now) - cachedAt : -1;
-        g_lastWeatherCode.store(cached);
-        g_pendingWeather.store(cached);
-        if (ageSeconds >= 0) {
-            logger->Info("Cached weather queued (age: %lld minutes).", ageSeconds / 60);
-            if (ageSeconds > 7LL * 24LL * 60LL * 60LL)
-                logger->Info("Cached weather is older than 7 days; it is used only as an offline fallback.");
-        } else {
-            logger->Info("Cached weather queued; cache timestamp unavailable.");
-        }
-    } else if (cached >= 0) {
-        logger->Error("Cached weather code is invalid; ignoring corrupted cache.");
-    }
+void QueueCachedWeather(){
+ if(!aml||!g_enabled||!g_syncWeather)return;int cached=-1;long long age=-1;
+ if(g_syncMode.load()==1){
+  int precip=0,cloud=50,wind=0;
+  if(!LoadPresetWeatherCache(g_activePreset.load(),cached,precip,cloud,wind,age)){
+   RTWInfo("No weather cache for active preset %d.",g_activePreset.load());return;}
+  g_weatherPrecipitationTenths.store(precip);g_weatherCloudCover.store(cloud);g_weatherWindSpeed.store(wind);
+ }else{
+  int32_t v=-1,ts=0;if(!aml->MLSGetInt("cached_weather_code",&v)||v<0||v>99){RTWInfo("No valid device weather cache.");return;}cached=v;
+  bool has=aml->MLSGetInt("cached_weather_timestamp",&ts);std::time_t now=std::time(nullptr);
+  age=has&&ts>0&&now>=ts?(long long)now-ts:-1;
+ }
+ g_lastWeatherCode.store(cached);g_pendingWeather.store(cached);
+ RTWInfo("Cached WMO %d queued for %s; age %lld minutes.",cached,g_syncMode.load()==1?"active preset":"device location",age>=0?age/60:-1LL);
+ if(age>7LL*86400LL)RTWInfo("Weather cache exceeds seven days; fallback only.");
 }
-
 void OnToggleChanged(int oldValue, int newValue, void* data) {
     const auto setting = static_cast<ToggleSetting>(reinterpret_cast<intptr_t>(data));
     const bool enabled = (newValue != 0);
@@ -914,6 +965,8 @@ ON_MOD_LOAD() {
 
 extern "C" void OnAllModsLoaded() {
     logger->SetTag("RealTime World");
+    InitFileLog();
+    RTWInfo("File diagnostics initialized: %s",g_fileLogPath[0]?g_fileLogPath:"unavailable");
     if (!aml) { logger->Error("AML interface unavailable."); return; }
 
     g_game = aml->GetLib("libGTASA.so");
