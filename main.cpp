@@ -24,6 +24,7 @@ constexpr const char* kSettings = "Settings";
 uintptr_t g_game = 0;
 std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
 std::atomic<int> g_pendingWeather{-1};
+std::atomic<int> g_lastClockLogStamp{-1};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<bool> g_weatherWorkerStarted{false};
 std::atomic<bool> g_weatherRefreshRequested{false};
@@ -157,8 +158,11 @@ void SyncClock() {
     using Fn = void (*)(uint8_t, uint8_t, uint8_t);
     auto setClock = reinterpret_cast<Fn>(g_game + kSetGameClockRva);
     setClock(hour, minute, day);
-    logger->Info("Clock synchronized from Android local time: %02u:%02u (day %u).",
-                 hour, minute, day);
+    const int clockStamp = static_cast<int>(day) * 1440 +
+                           static_cast<int>(hour) * 60 + static_cast<int>(minute);
+    if (g_lastClockLogStamp.exchange(clockStamp) != clockStamp) {
+        logger->Info("Clock synchronized: %02u:%02u (day %u).", hour, minute, day);
+    }
 #else
     if (g_syncClock) logger->Info("ARM32 clock sync skipped: function RVA is not verified.");
 #endif
@@ -208,9 +212,12 @@ void WeatherRefreshWorker() {
     for (;;) {
         const bool requested = g_weatherRefreshRequested.exchange(false);
         if (requested || secondsUntilRefresh <= 0) {
-            if (g_enabled.load() && g_syncWeather.load()) {
+            const bool needWeather = g_syncWeather.load();
+            const bool needPresetTimezone = g_syncMode.load() == 1 &&
+                g_syncClock.load() && !g_presetTimezoneReady.load();
+            if (g_enabled.load() && (needWeather || needPresetTimezone)) {
                 int code = -1;
-                if (FetchWeatherCode(code)) {
+                if (FetchWeatherCode(code) && needWeather && g_syncWeather.load()) {
                     const int previous = g_lastWeatherCode.exchange(code);
                     if (previous < 0 || ToGtaWeather(previous) != ToGtaWeather(code)) {
                         g_pendingWeather.store(code);
@@ -328,7 +335,9 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         StartWeatherRefreshWorker();
     }
 
-    if (g_enabled && g_syncWeather) StartWeatherRefreshWorker();
+    if (g_enabled && (g_syncWeather ||
+        (g_syncMode.load() == 1 && g_syncClock.load())))
+        StartWeatherRefreshWorker();
     if (g_enabled && g_syncClock) SyncClock();
 }
 
@@ -399,8 +408,10 @@ extern "C" void OnAllModsLoaded() {
     if (g_syncWeather && g_enabled) {
         // Apply cached weather immediately as fallback while the worker fetches online data.
         QueueCachedWeather();
-        StartWeatherRefreshWorker();
     }
+    if (g_enabled && (g_syncWeather ||
+        (g_syncMode.load() == 1 && g_syncClock.load())))
+        StartWeatherRefreshWorker();
 
     HOOK(ClockUpdate, g_game + kClockUpdateRva);
     if (g_enabled && g_syncClock) SyncClock();
