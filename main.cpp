@@ -67,8 +67,12 @@ bool GetPresetCoordinates(int preset, double& lat, double& lon) {
     if (!cfg || preset < 1 || preset > 10) return false;
     char section[16];
     std::snprintf(section, sizeof(section), "Preset%d", preset);
-    lat = static_cast<double>(cfg->GetFloat("Latitude", 0.0f, section));
-    lon = static_cast<double>(cfg->GetFloat("Longitude", 0.0f, section));
+    const float defaultLat = preset == 1 ? -6.20880f :
+                             (preset == 2 ? 35.67620f : 0.0f);
+    const float defaultLon = preset == 1 ? 106.84560f :
+                             (preset == 2 ? 139.65030f : 0.0f);
+    lat = static_cast<double>(cfg->GetFloat("Latitude", defaultLat, section));
+    lon = static_cast<double>(cfg->GetFloat("Longitude", defaultLon, section));
     return ValidCoordinates(lat, lon);
 }
 
