@@ -40,6 +40,7 @@ std::atomic<bool> g_weatherWorkerStarted{false};
 std::atomic<bool> g_weatherRefreshRequested{false};
 std::atomic<int> g_syncMode{0}; // 0=DEVICE, 1=LOCATION_PRESET
 std::atomic<int> g_activePreset{1};
+std::atomic<int> g_weatherRefreshIntervalMinutes{15};
 std::atomic<int> g_presetUtcOffset{0};
 std::atomic<bool> g_presetTimezoneReady{false};
 ISAUtils* sautils = nullptr;
@@ -49,7 +50,8 @@ enum class ToggleSetting : intptr_t {
     SyncClock = 1,
     SyncWeather = 2,
     SyncMode = 3,
-    ActivePreset = 4
+    ActivePreset = 4,
+    RefreshInterval = 5
 };
 
 // SA Utils keeps the switchesArray pointer for later menu rendering.
@@ -62,6 +64,13 @@ const char* kOnOff[] = {
 const char* kSyncModes[] = {
     "Device",
     "Location Preset",
+    nullptr
+};
+const char* kRefreshIntervals[] = {
+    "5 minutes",
+    "15 minutes",
+    "30 minutes",
+    "60 minutes",
     nullptr
 };
 char g_presetNameStorage[10][64] = {};
@@ -512,7 +521,6 @@ bool FetchWeatherCode(int& code) {
 void BeginWeatherTransition(int weatherCode);
 
 void WeatherRefreshWorker() {
-    constexpr int kRefreshIntervalSeconds = 15 * 60;
     int secondsUntilRefresh = 0; // Fetch once immediately after startup.
     logger->Info("Weather auto-refresh worker started (15-minute interval).");
     for (;;) {
@@ -537,7 +545,10 @@ void WeatherRefreshWorker() {
                     }
                 }
             }
-            secondsUntilRefresh = kRefreshIntervalSeconds;
+            int intervalMinutes = g_weatherRefreshIntervalMinutes.load();
+            if (intervalMinutes != 5 && intervalMinutes != 15 &&
+                intervalMinutes != 30 && intervalMinutes != 60) intervalMinutes = 15;
+            secondsUntilRefresh = intervalMinutes * 60;
         }
         // Short polling interval lets mode/preset changes request an immediate refresh.
         std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -790,6 +801,15 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             g_weatherRefreshRequested.store(true);
             break;
         }
+        case ToggleSetting::RefreshInterval: {
+            static const int intervals[] = {5, 15, 30, 60};
+            const int index = (newValue >= 0 && newValue <= 3) ? newValue : 1;
+            const int minutes = intervals[index];
+            g_weatherRefreshIntervalMinutes.store(minutes);
+            SaveConfigInt("WeatherRefreshIntervalMinutes", minutes, kSettings);
+            g_weatherRefreshRequested.store(true);
+            break;
+        }
     }
 
     aml->MLSSaveFile();
@@ -836,6 +856,14 @@ extern "C" void OnAllModsLoaded() {
         g_syncMode.store(mode && std::strcmp(mode, "LOCATION_PRESET") == 0 ? 1 : 0);
         const int preset = cfg->GetInt("ActivePreset", 1, kSettings);
         if (preset >= 1 && preset <= 10) g_activePreset.store(preset);
+        int refreshMinutes = cfg->GetInt("WeatherRefreshIntervalMinutes", 15, kSettings);
+        if (refreshMinutes != 5 && refreshMinutes != 15 &&
+            refreshMinutes != 30 && refreshMinutes != 60) {
+            logger->Error("Invalid weather refresh interval; recovering to 15 minutes.");
+            refreshMinutes = 15;
+            SaveConfigInt("WeatherRefreshIntervalMinutes", refreshMinutes, kSettings);
+        }
+        g_weatherRefreshIntervalMinutes.store(refreshMinutes);
     }
 
 #if defined(AML64)
@@ -876,6 +904,13 @@ extern "C" void OnAllModsLoaded() {
         sautils->AddClickableItem(tab, "Active Location Preset", safePresetIndex,
             0, 9, g_presetNames, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::ActivePreset)));
+        const int refreshMinutes = g_weatherRefreshIntervalMinutes.load();
+        const int refreshIndex = refreshMinutes == 5 ? 0 :
+                                 (refreshMinutes == 30 ? 2 :
+                                 (refreshMinutes == 60 ? 3 : 1));
+        sautils->AddClickableItem(tab, "Weather Refresh Interval", refreshIndex,
+            0, 3, kRefreshIntervals, OnToggleChanged,
+            reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::RefreshInterval)));
         logger->Info("SA Utils settings tab registered.");
     } else {
         logger->Error("SA Utils interface unavailable; in-game toggles were not registered.");
