@@ -29,6 +29,7 @@ std::atomic<int> g_lastClockLogStamp{-1};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<int> g_lastGtaWeather{-1};
 std::atomic<int> g_weatherTransitionTarget{-1};
+std::atomic<int> g_weatherTransitionWmoCode{-1};
 std::atomic<int> g_weatherTransitionNext{-1};
 std::atomic<int64_t> g_weatherTransitionLastMs{0};
 
@@ -503,6 +504,7 @@ void BeginWeatherTransition(int weatherCode) {
         return;
     }
     g_weatherTransitionTarget.store(target);
+    g_weatherTransitionWmoCode.store(weatherCode);
     g_weatherTransitionNext.store(
         NextWeatherTransitionStep(g_lastGtaWeather.load(), target));
     g_weatherTransitionLastMs.store(0);
@@ -525,6 +527,13 @@ void UpdateWeatherTransition() {
     g_lastGtaWeather.store(next);
     g_weatherTransitionLastMs.store(nowMs);
     if (next == target) {
+        const int wmoCode = g_weatherTransitionWmoCode.exchange(-1);
+        if (wmoCode >= 0 && wmoCode <= 99) {
+            aml->MLSSetInt("cached_weather_code", wmoCode);
+            aml->MLSSetInt("cached_weather_timestamp",
+                static_cast<int32_t>(std::time(nullptr)));
+            aml->MLSSaveFile();
+        }
         g_weatherTransitionTarget.store(-1);
         g_weatherTransitionNext.store(-1);
         logger->Info("Staged weather transition completed at GTA weather %d.", target);
