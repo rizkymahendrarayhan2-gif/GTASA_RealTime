@@ -264,6 +264,50 @@ bool ParseFirstArrayNumber(const char* json, const char* key, int& value) {
     return true;
 }
 
+bool ParseFirstArrayDouble(const char* json, const char* key, double& value) {
+    if (!json || !key) return false;
+    char token[80];
+    std::snprintf(token, sizeof(token), "\"%s\"", key);
+    const char* p = std::strstr(json, token);
+    if (!p || !(p = std::strchr(p, '['))) return false;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
+    if (*p == 'n' || *p == 'N') return false;
+    char* end = nullptr;
+    value = std::strtod(p, &end);
+    return end != p;
+}
+
+bool ParseFirstArrayString(const char* json, const char* key, char* out, size_t outSize) {
+    if (!json || !key || !out || outSize < 2) return false;
+    char token[80];
+    std::snprintf(token, sizeof(token), "\"%s\"", key);
+    const char* p = std::strstr(json, token);
+    if (!p || !(p = std::strchr(p, '['))) return false;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
+    if (*p != '"') return false;
+    ++p;
+    const char* end = std::strchr(p, '"');
+    if (!end) return false;
+    const size_t length = static_cast<size_t>(end - p);
+    const size_t copyLength = length < outSize - 1 ? length : outSize - 1;
+    std::memcpy(out, p, copyLength);
+    out[copyLength] = '\\0';
+    return copyLength > 0;
+}
+
+int ParseIsoLocalMinute(const char* value) {
+    if (!value) return -1;
+    const char* t = std::strchr(value, 'T');
+    if (!t) return -1;
+    int hour = -1, minute = -1;
+    if (std::sscanf(t + 1, "%d:%d", &hour, &minute) != 2 ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59) return -1;
+    return hour * 60 + minute;
+}
+
+
 void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
     if (!response) return;
     const std::time_t now = std::time(nullptr);
@@ -283,14 +327,48 @@ void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
     }
     const int moon = CalculateMoonPhaseIndex(now);
     aml->MLSSetInt("rtw_moon_phase", moon);
+    // Current-condition telemetry is stored as scaled integers to keep MLS portable.
+    double currentValue = 0.0;
+    if (ReadJsonDouble(response, "temperature_2m", currentValue))
+        aml->MLSSetInt("rtw_current_temp_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
+    if (ReadJsonDouble(response, "apparent_temperature", currentValue))
+        aml->MLSSetInt("rtw_current_apparent_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
+    if (ReadJsonDouble(response, "relative_humidity_2m", currentValue))
+        aml->MLSSetInt("rtw_current_humidity", static_cast<int32_t>(std::lround(currentValue)));
+    if (ReadJsonDouble(response, "pressure_msl", currentValue))
+        aml->MLSSetInt("rtw_current_pressure_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
+    if (ReadJsonDouble(response, "wind_direction_10m", currentValue))
+        aml->MLSSetInt("rtw_current_wind_direction", static_cast<int32_t>(std::lround(currentValue)));
+    if (ReadJsonDouble(response, "uv_index", currentValue))
+        aml->MLSSetInt("rtw_current_uv_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
+    if (ReadJsonDouble(response, "is_day", currentValue))
+        aml->MLSSetInt("rtw_current_is_day", currentValue >= 0.5 ? 1 : 0);
+    aml->MLSSetInt("rtw_current_metrics_timestamp", static_cast<int32_t>(now));
+
     int forecastCode = -1, precipitationChance = -1;
     if (ParseFirstArrayNumber(response, "weather_code", forecastCode) &&
-        ParseFirstArrayNumber(response, "precipitation_probability_max", precipitationChance)) {
+        ParseFirstArrayNumber(response, "precipitation_probability_max", precipitationChance) &&
+        precipitationChance >= 0 && precipitationChance <= 100) {
         aml->MLSSetInt("rtw_forecast_weather_code", forecastCode);
         aml->MLSSetInt("rtw_forecast_precip_probability", precipitationChance);
+        double dailyValue = 0.0;
+        if (ParseFirstArrayDouble(response, "temperature_2m_max", dailyValue))
+            aml->MLSSetInt("rtw_forecast_temp_max_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
+        if (ParseFirstArrayDouble(response, "temperature_2m_min", dailyValue))
+            aml->MLSSetInt("rtw_forecast_temp_min_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
+        if (ParseFirstArrayDouble(response, "uv_index_max", dailyValue))
+            aml->MLSSetInt("rtw_forecast_uv_max_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
+        char isoTime[48]{};
+        if (ParseFirstArrayString(response, "sunrise", isoTime, sizeof(isoTime))) {
+            const int localMinute = ParseIsoLocalMinute(isoTime);
+            if (localMinute >= 0) aml->MLSSetInt("rtw_sunrise_local_min", localMinute);
+        }
+        if (ParseFirstArrayString(response, "sunset", isoTime, sizeof(isoTime))) {
+            const int localMinute = ParseIsoLocalMinute(isoTime);
+            if (localMinute >= 0) aml->MLSSetInt("rtw_sunset_local_min", localMinute);
+        }
         aml->MLSSetInt("rtw_forecast_timestamp", static_cast<int32_t>(now));
-        logger->Info("Forecast cached: first-day WMO %d, precipitation chance %d%%.",
-                     forecastCode, precipitationChance);
+        logger->Info("Forecast cached: WMO %d, rain chance %d%%.", forecastCode, precipitationChance);
     }
     aml->MLSSaveFile();
 }
@@ -431,6 +509,8 @@ bool FetchWeatherCode(int& code) {
 #endif
 }
 
+void BeginWeatherTransition(int weatherCode);
+
 void WeatherRefreshWorker() {
     constexpr int kRefreshIntervalSeconds = 15 * 60;
     int secondsUntilRefresh = 0; // Fetch once immediately after startup.
@@ -567,6 +647,39 @@ void RestoreOfflineForecastAndAstronomy() {
                      sunrise / 60, sunrise % 60, sunset / 60, sunset % 60);
     if (hasMoon && moon >= 0 && moon <= 7)
         logger->Info("Offline moon phase restored (index %d of 8).", moon);
+
+    int32_t tempMax = 0, tempMin = 0, rainChance = -1, uvMax = -1;
+    const bool hasMax = aml->MLSGetInt("rtw_forecast_temp_max_tenths", &tempMax);
+    const bool hasMin = aml->MLSGetInt("rtw_forecast_temp_min_tenths", &tempMin);
+    aml->MLSGetInt("rtw_forecast_precip_probability", &rainChance);
+    aml->MLSGetInt("rtw_forecast_uv_max_tenths", &uvMax);
+    if (hasMax && hasMin && tempMax >= -1000 && tempMax <= 700 &&
+        tempMin >= -1000 && tempMin <= 700)
+        logger->Info("Offline forecast temperatures restored: max %.1f C, min %.1f C.",
+                     tempMax / 10.0, tempMin / 10.0);
+    if (rainChance >= 0 && rainChance <= 100)
+        logger->Info("Offline precipitation probability restored: %d%%.", rainChance);
+    if (uvMax >= 0 && uvMax <= 200)
+        logger->Info("Offline daily maximum UV index restored: %.1f.", uvMax / 10.0);
+
+    int32_t localSunrise = -1, localSunset = -1;
+    if (aml->MLSGetInt("rtw_sunrise_local_min", &localSunrise) &&
+        aml->MLSGetInt("rtw_sunset_local_min", &localSunset) &&
+        localSunrise >= 0 && localSunrise < 1440 &&
+        localSunset >= 0 && localSunset < 1440)
+        logger->Info("Offline local solar times restored: sunrise %02d:%02d, sunset %02d:%02d.",
+                     localSunrise / 60, localSunrise % 60,
+                     localSunset / 60, localSunset % 60);
+
+    int32_t currentTemp = 0, feelsLike = 0, humidity = -1, pressure = 0;
+    if (aml->MLSGetInt("rtw_current_temp_tenths", &currentTemp))
+        logger->Info("Offline current temperature restored: %.1f C.", currentTemp / 10.0);
+    if (aml->MLSGetInt("rtw_current_apparent_tenths", &feelsLike))
+        logger->Info("Offline apparent temperature restored: %.1f C.", feelsLike / 10.0);
+    if (aml->MLSGetInt("rtw_current_humidity", &humidity) && humidity >= 0 && humidity <= 100)
+        logger->Info("Offline relative humidity restored: %d%%.", humidity);
+    if (aml->MLSGetInt("rtw_current_pressure_tenths", &pressure) && pressure > 0)
+        logger->Info("Offline sea-level pressure restored: %.1f hPa.", pressure / 10.0);
 }
 
 void StartWeatherRefreshWorker() {
