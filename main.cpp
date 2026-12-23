@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <cstdint>
@@ -630,7 +631,13 @@ bool FetchWeatherCode(int& code) {
             }
             const char* p = std::strstr(fallback, "\"weatherCode\"");
             if (p && (p = std::strchr(p, ':'))) {
-                const int wttrCode = std::atoi(p + 1);
+                ++p;
+                while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
+                if (*p < '0' || *p > '9') {
+                    RTWInfo("Fallback provider returned an invalid weatherCode.");
+                    return false;
+                }
+                const int wttrCode = std::atoi(p);
                 // Convert wttr.in condition codes to conservative WMO groups.
                 switch (wttrCode) {
                     case 113: code = 0; break;
@@ -742,16 +749,25 @@ void WeatherRefreshWorker() {
             int intervalMinutes = g_weatherRefreshIntervalMinutes.load();
             if (intervalMinutes != 5 && intervalMinutes != 15 &&
                 intervalMinutes != 30 && intervalMinutes != 60) intervalMinutes = 15;
-            if (attemptedFetch && !fetchSucceeded) {
+            const bool presetTimezoneStillMissing =
+                g_syncMode.load() == 1 && g_syncClock.load() &&
+                !g_presetTimezoneReady.load();
+            if (attemptedFetch && (!fetchSucceeded || presetTimezoneStillMissing)) {
                 ++consecutiveFailures;
-                // Retry quickly after transient network/provider errors, then
-                // cap retries at 15 minutes to avoid hammering either endpoint.
+                // A weather-only fallback may succeed without returning a
+                // timezone offset. Keep retrying until preset clock sync has
+                // a valid offset instead of waiting the full refresh interval.
                 const int retryDelays[] = {60, 120, 240, 480, 900};
                 const int retryIndex = consecutiveFailures <= 5
                     ? consecutiveFailures - 1 : 4;
                 secondsUntilRefresh = retryDelays[retryIndex];
-                RTWInfo("Weather fetch failed; retry scheduled in %d seconds (failure %d).",
-                             secondsUntilRefresh, consecutiveFailures);
+                if (presetTimezoneStillMissing && fetchSucceeded) {
+                    RTWInfo("Weather fetched, but preset timezone is still unavailable; retry scheduled in %d seconds.",
+                            secondsUntilRefresh);
+                } else {
+                    RTWInfo("Weather fetch failed; retry scheduled in %d seconds (failure %d).",
+                            secondsUntilRefresh, consecutiveFailures);
+                }
             } else {
                 if (fetchSucceeded) consecutiveFailures = 0;
                 secondsUntilRefresh = intervalMinutes * 60;
@@ -1066,12 +1082,12 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
 }
 
 ON_MOD_LOAD() {
-    logger->SetTag("RealTime World");
+    if (logger) logger->SetTag("RealTime World");
     if (!aml) RTWError("AML interface unavailable.");
 }
 
 extern "C" void OnAllModsLoaded() {
-    logger->SetTag("RealTime World");
+    if (logger) logger->SetTag("RealTime World");
     if (!aml) { RTWError("AML interface unavailable."); return; }
 
     // Read this before initializing the file logger so LogEnabled=0 prevents
@@ -1141,7 +1157,7 @@ extern "C" void OnAllModsLoaded() {
             0, 1, kSyncModes, OnToggleChanged,
             reinterpret_cast<void*>(static_cast<intptr_t>(ToggleSetting::SyncMode)));
         const char* defaultPresetNames[10] = {
-            "Jakarta", "Tokyo", "Preset 3", "Preset 4", "Preset 5",
+            "Preset 1", "Preset 2", "Preset 3", "Preset 4", "Preset 5",
             "Preset 6", "Preset 7", "Preset 8", "Preset 9", "Preset 10"
         };
         for (int i = 0; i < 10; ++i) {
