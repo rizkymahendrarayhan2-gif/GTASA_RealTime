@@ -87,3 +87,8 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 
 
 - Weather request retries use bounded backoff (1, 2, 4, 8, and 15 minutes) after failures, reducing the chance that a temporary outage leaves the plugin waiting for the full configured interval.
+
+## Reliability audit updates
+- Location Preset mode now restores each preset's last successful UTC offset from AML persistent storage while offline. Offsets are stored separately per preset and accepted for up to seven days; older entries are rejected to avoid silently using stale timezone/DST data.
+- Weather requests capture the selected mode and preset before network access. Responses are discarded if the user changes location mode or preset while a request is in flight, preventing weather or timezone data from one location being applied to another.
+- Disabling the plugin or weather synchronization cancels any queued staged-weather transition so an old transition cannot resume unexpectedly when synchronization is enabled again.
