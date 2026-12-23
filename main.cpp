@@ -80,7 +80,6 @@ bool GetDeviceCoordinates(double& lat, double& lon) {
     auto readNumber = [&](const char* key, double& value) -> bool {
         char token[48];
         std::snprintf(token, sizeof(token), "\"%s\"", key);
-                      key);
         const char* p = std::strstr(response, token);
         if (!p || !(p = std::strchr(p, ':'))) return false;
         ++p;
