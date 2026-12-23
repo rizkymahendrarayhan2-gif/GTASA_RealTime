@@ -72,6 +72,50 @@ bool ValidCoordinates(double lat, double lon) {
            !(lat == 0.0 && lon == 0.0);
 }
 
+bool GetPresetCoordinates(int preset, double& lat, double& lon);
+
+void SaveConfigString(const char* key, const char* value, const char* section) {
+    if (!cfg) return;
+    ConfigEntry* entry = cfg->Bind(key, value, section);
+    if (entry) {
+        entry->SetString(value);
+        delete entry;
+        cfg->Save();
+    }
+}
+
+void SaveConfigInt(const char* key, int value, const char* section) {
+    if (!cfg) return;
+    ConfigEntry* entry = cfg->Bind(key, value, section);
+    if (entry) {
+        entry->SetInt(value);
+        delete entry;
+        cfg->Save();
+    }
+}
+
+void ValidateAndRecoverConfig() {
+    if (!cfg) return;
+    const char* mode = cfg->GetString("SyncMode", "DEVICE", kSettings);
+    if (!mode || (std::strcmp(mode, "DEVICE") != 0 &&
+                  std::strcmp(mode, "LOCATION_PRESET") != 0)) {
+        logger->Error("Invalid SyncMode in INI; recovering to DEVICE.");
+        SaveConfigString("SyncMode", "DEVICE", kSettings);
+        g_syncMode.store(0);
+    }
+    const int preset = cfg->GetInt("ActivePreset", 1, kSettings);
+    if (preset < 1 || preset > 10) {
+        logger->Error("ActivePreset is outside 1..10; recovering to preset 1.");
+        SaveConfigInt("ActivePreset", 1, kSettings);
+        g_activePreset.store(1);
+    }
+    for (int i = 1; i <= 10; ++i) {
+        double lat = 0.0, lon = 0.0;
+        if (!GetPresetCoordinates(i, lat, lon))
+            logger->Info("Preset %d has invalid or empty coordinates; it will not be used until corrected.", i);
+    }
+}
+
 bool GetPresetCoordinates(int preset, double& lat, double& lon) {
     if (!cfg || preset < 1 || preset > 10) return false;
     char section[16];
@@ -270,6 +314,8 @@ DECL_HOOKv(ClockUpdate) {
             using Fn = void (*)(short);
             reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(ToGtaWeather(code));
             aml->MLSSetInt("cached_weather_code", code);
+            aml->MLSSetInt("cached_weather_timestamp",
+                static_cast<int32_t>(std::time(nullptr)));
             aml->MLSSaveFile();
             logger->Info("Weather applied and cached (Open-Meteo code %d).", code);
         }
@@ -280,10 +326,23 @@ DECL_HOOKv(ClockUpdate) {
 void QueueCachedWeather() {
     if (!aml || !g_enabled || !g_syncWeather) return;
     int32_t cached = -1;
-    if (aml->MLSGetInt("cached_weather_code", &cached) && cached >= 0) {
+    if (aml->MLSGetInt("cached_weather_code", &cached) && cached >= 0 && cached <= 99) {
+        int32_t cachedAt = 0;
+        const bool hasTimestamp = aml->MLSGetInt("cached_weather_timestamp", &cachedAt);
+        const std::time_t now = std::time(nullptr);
+        const long long ageSeconds = hasTimestamp && cachedAt > 0 && now >= cachedAt
+            ? static_cast<long long>(now) - cachedAt : -1;
         g_lastWeatherCode.store(cached);
         g_pendingWeather.store(cached);
-        logger->Info("Cached weather queued.");
+        if (ageSeconds >= 0) {
+            logger->Info("Cached weather queued (age: %lld minutes).", ageSeconds / 60);
+            if (ageSeconds > 7LL * 24LL * 60LL * 60LL)
+                logger->Info("Cached weather is older than 7 days; it is used only as an offline fallback.");
+        } else {
+            logger->Info("Cached weather queued; cache timestamp unavailable.");
+        }
+    } else if (cached >= 0) {
+        logger->Error("Cached weather code is invalid; ignoring corrupted cache.");
     }
 }
 
@@ -375,6 +434,7 @@ extern "C" void OnAllModsLoaded() {
     if (aml->MLSGetInt("RTWSyncClock", &stored)) g_syncClock = (stored != 0);
     if (aml->MLSGetInt("RTWSyncWeather", &stored)) g_syncWeather = (stored != 0);
     if (cfg) {
+        ValidateAndRecoverConfig();
         const char* mode = cfg->GetString("SyncMode", "DEVICE", kSettings);
         g_syncMode.store(mode && std::strcmp(mode, "LOCATION_PRESET") == 0 ? 1 : 0);
         const int preset = cfg->GetInt("ActivePreset", 1, kSettings);
@@ -434,6 +494,17 @@ extern "C" void OnAllModsLoaded() {
 
     HOOK(ClockUpdate, g_game + kClockUpdateRva);
     if (g_enabled && g_syncClock) SyncClock();
+    logger->Info("Diagnostics: mode=%s, active preset=%d, enabled=%d, sync-time=%d, sync-weather=%d.",
+        g_syncMode.load() == 1 ? "LOCATION_PRESET" : "DEVICE",
+        g_activePreset.load(), g_enabled.load() ? 1 : 0,
+        g_syncClock.load() ? 1 : 0, g_syncWeather.load() ? 1 : 0);
+    double diagLat = 0.0, diagLon = 0.0;
+    if (g_syncMode.load() == 1) {
+        if (GetPresetCoordinates(g_activePreset.load(), diagLat, diagLon))
+            logger->Info("Active preset coordinates valid: %.5f, %.5f.", diagLat, diagLon);
+        else
+            logger->Error("Active preset coordinates are invalid; sync is waiting for valid coordinates.");
+    }
     logger->Info("Loaded. Toggle controls are available in Settings > RealTime World.");
 #else
     logger->Error("This build only supports the verified ARM64 game binary.");
