@@ -26,6 +26,7 @@ END_DEPLIST()
 
 namespace {
 std::mutex g_fileLogMutex;
+std::mutex g_loggerMutex;
 char g_fileLogPath[512] = {};
 std::atomic<bool> g_fileLogEnabled{true};
 
@@ -120,7 +121,11 @@ void InitFileLog(bool enabled) {
 
 void RTWWriteLog(const char* level,const char* fmt,va_list args){
     char msg[1024]{}; std::vsnprintf(msg,sizeof(msg),fmt,args);
-    if(logger){if(std::strcmp(level,"ERROR")==0)logger->Error("%s",msg);else logger->Info("%s",msg);}
+    if (logger) {
+        std::lock_guard<std::mutex> loggerLock(g_loggerMutex);
+        if (std::strcmp(level, "ERROR") == 0) logger->Error("%s", msg);
+        else logger->Info("%s", msg);
+    }
     if (!g_fileLogEnabled.load()) return;
     std::lock_guard<std::mutex> lock(g_fileLogMutex);
     if(!g_fileLogPath[0])return;
@@ -326,22 +331,40 @@ bool RestorePresetTimezone(int preset) {
 }
 
 bool GetDeviceCoordinates(double& lat, double& lon) {
-    char response[4096]{};
-    if (!aml->DownloadFileToData("https://ipapi.co/json/", response, sizeof(response)))
-        return false;
-    auto readNumber = [&](const char* key, double& value) -> bool {
-        char token[48];
-        std::snprintf(token, sizeof(token), "\"%s\"", key);
-        const char* p = std::strstr(response, token);
-        if (!p || !(p = std::strchr(p, ':'))) return false;
-        ++p;
-        while (*p == ' ' || *p == '\t') ++p;
-        char* end = nullptr;
-        value = std::strtod(p, &end);
-        return end != p;
+    if (!aml) return false;
+    auto parseCoordinates = [&](const char* response, const char* latKey,
+                                const char* lonKey) -> bool {
+        auto readNumber = [&](const char* key, double& value) -> bool {
+            char token[48];
+            std::snprintf(token, sizeof(token), "\"%s\"", key);
+            const char* p = std::strstr(response, token);
+            if (!p || !(p = std::strchr(p, ':'))) return false;
+            ++p;
+            while (*p == ' ' || *p == '\t') ++p;
+            char* end = nullptr;
+            value = std::strtod(p, &end);
+            return end != p && std::isfinite(value);
+        };
+        return response && readNumber(latKey, lat) && readNumber(lonKey, lon) &&
+               ValidCoordinates(lat, lon);
     };
-    return readNumber("latitude", lat) && readNumber("longitude", lon) &&
-           ValidCoordinates(lat, lon);
+
+    char response[4096]{};
+    if (aml->DownloadFileToData("https://ipapi.co/json/", response, sizeof(response)) &&
+        parseCoordinates(response, "latitude", "longitude")) {
+        RTWInfo("Device geolocation provider: ipapi.co.");
+        return true;
+    }
+
+    // Independent backup provider; mobile carrier/VPN geolocation remains approximate.
+    std::memset(response, 0, sizeof(response));
+    if (aml->DownloadFileToData("https://ipwho.is/", response, sizeof(response)) &&
+        parseCoordinates(response, "latitude", "longitude")) {
+        RTWInfo("Device geolocation provider: ipwho.is fallback.");
+        return true;
+    }
+    RTWInfo("Both public-IP geolocation providers failed or returned invalid coordinates.");
+    return false;
 }
 
 int ReadWeatherCode(const char* json) {
@@ -676,9 +699,9 @@ bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
     return true;
 }
 
-void SyncClock() {
+bool SyncClock() {
 #if defined(AML64)
-    if (!g_enabled || !g_syncClock || !g_game || !g_clockHookInstalled.load()) return;
+    if (!g_enabled || !g_syncClock || !g_game || !g_clockHookInstalled.load()) return false;
 
     uint8_t hour = 0, minute = 0, day = 1;
     if (!GetAndroidLocalClock(hour, minute, day)) {
@@ -696,7 +719,7 @@ void SyncClock() {
             else
                 RTWError("Could not read local time from Android Calendar.");
         }
-        return;
+        return false;
     }
     g_lastClockErrorLogMs.store(0);
 
@@ -715,8 +738,10 @@ void SyncClock() {
     if (g_lastClockLogStamp.exchange(clockStamp) != clockStamp) {
         RTWInfo("Clock synchronized: %02u:%02u (day %u).", hour, minute, day);
     }
+    return true;
 #else
     if (g_syncClock) RTWInfo("ARM32 clock sync skipped: function RVA is not verified.");
+    return false;
 #endif
 }
 
@@ -749,6 +774,10 @@ bool FetchWeatherCode(int& code) {
         RTWInfo("Discarding location request because the active preset changed before weather lookup.");
         return false;
     }
+    // When weather sync is disabled, do not make unnecessary weather requests.
+    // The worker still retries this function if the preset timezone is missing.
+    if (!g_syncWeather.load())
+        return IsPresetTimezoneReadyForCurrentLocation();
 
     char url[768], response[8192]{};
     std::snprintf(url, sizeof(url),
@@ -1076,11 +1105,11 @@ DECL_HOOKv(ClockUpdate) {
     // Do not run the game's accelerated clock update while real-time sync is
     // active. The original update lets GTA advance independently and causes
     // the visible real-time/game-time minute flicker.
-    if (!g_enabled || !g_syncClock || !g_game) {
+    // Preserve GTA's normal clock progression while a preset timezone is
+    // unavailable. Only suppress the original update after a real-time value
+    // was successfully applied on this invocation.
+    if (!g_enabled || !g_syncClock || !g_game || !SyncClock())
         ClockUpdate();
-    } else {
-        SyncClock();
-    }
 
     if (g_enabled && g_syncWeather) {
         const int code = g_pendingWeather.exchange(-1);
@@ -1353,7 +1382,8 @@ extern "C" void OnAllModsLoaded() {
 
     const uintptr_t gameLength = aml->GetLibLength("libGTASA.so");
     const bool clockRvaInRange = gameLength == 0 ||
-        (kClockUpdateRva < gameLength && kClockUpdateRva + 16 <= gameLength);
+        (kClockUpdateRva < gameLength && kClockUpdateRva + 16 <= gameLength &&
+         kSetGameClockRva < gameLength && kSetGameClockRva + 16 <= gameLength);
     const bool weatherRvaInRange = gameLength == 0 ||
         (kForceWeatherNowRva < gameLength && kForceWeatherNowRva + 16 <= gameLength);
     g_weatherFunctionReady.store(weatherRvaInRange);
