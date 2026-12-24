@@ -159,6 +159,8 @@ std::atomic<int> g_weatherRefreshIntervalMinutes{15};
 std::atomic<unsigned int> g_locationConfigGeneration{0};
 std::atomic<int> g_presetUtcOffset{0};
 std::atomic<bool> g_presetTimezoneReady{false};
+std::atomic<unsigned int> g_presetTimezoneGeneration{0};
+std::atomic<int> g_presetTimezonePreset{0};
 ISAUtils* sautils = nullptr;
 
 enum class ToggleSetting : intptr_t {
@@ -286,6 +288,13 @@ bool GetPresetCoordinates(int preset, double& lat, double& lon) {
 
 // Device mode uses public-IP geolocation as a permission-free fallback.
 // It is approximate and may resolve to the carrier/VPN gateway, not the phone's GPS.
+bool IsPresetTimezoneReadyForCurrentLocation() {
+    return g_presetTimezoneReady.load() &&
+           g_syncMode.load() == 1 &&
+           g_presetTimezonePreset.load() == g_activePreset.load() &&
+           g_presetTimezoneGeneration.load() == g_locationConfigGeneration.load();
+}
+
 bool RestorePresetTimezone(int preset) {
     if (!aml || preset < 1 || preset > 10) return false;
     char offsetKey[64], timestampKey[64];
@@ -305,6 +314,8 @@ bool RestorePresetTimezone(int preset) {
         return false;
     }
     g_presetUtcOffset.store(offset);
+    g_presetTimezonePreset.store(preset);
+    g_presetTimezoneGeneration.store(g_locationConfigGeneration.load());
     g_presetTimezoneReady.store(true);
     RTWInfo("Preset %d timezone restored from cache (UTC offset %d seconds).",
                  preset, offset);
@@ -397,6 +408,8 @@ void SavePresetTimezoneOffset(int preset, int seconds,
     }
 
     g_presetUtcOffset.store(seconds);
+    g_presetTimezonePreset.store(preset);
+    g_presetTimezoneGeneration.store(requestGeneration);
     g_presetTimezoneReady.store(true);
     RTWInfo("Active preset %d timezone offset activated (%d seconds).", preset, seconds);
 }
@@ -644,7 +657,7 @@ bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
     std::tm local{};
     if (now == static_cast<std::time_t>(-1)) return false;
     if (g_syncMode.load() == 1) {
-        if (!g_presetTimezoneReady.load()) return false;
+        if (!IsPresetTimezoneReadyForCurrentLocation()) return false;
         const std::time_t presetLocal = now + g_presetUtcOffset.load();
         if (!gmtime_r(&presetLocal, &local)) return false;
     } else if (!localtime_r(&now, &local)) {
@@ -764,7 +777,7 @@ bool FetchWeatherCode(int& code) {
                     g_weatherWindSpeed.store(0);
                     if(requestMode==1) {
                         SavePresetWeatherCache(requestPreset,code,0,50,0);
-                        if (g_syncClock.load() && !g_presetTimezoneReady.load())
+                        if (g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation())
                             FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
                     }
                     return true;
@@ -796,7 +809,7 @@ bool FetchWeatherCode(int& code) {
         if (ReadJsonDouble(response, "utc_offset_seconds", offsetValue) &&
             offsetValue >= -43200.0 && offsetValue <= 50400.0) {
             SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue), requestGeneration);
-        } else if (g_syncClock.load() && !g_presetTimezoneReady.load()) {
+        } else if (g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation()) {
             FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
         }
     }
@@ -821,7 +834,7 @@ void WeatherRefreshWorker() {
         if (requested || secondsUntilRefresh <= 0) {
             const bool needWeather = g_syncWeather.load();
             const bool needPresetTimezone = g_syncMode.load() == 1 &&
-                g_syncClock.load() && !g_presetTimezoneReady.load();
+                g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation();
             bool attemptedFetch = false;
             bool fetchSucceeded = false;
             if (g_enabled.load() && (needWeather || needPresetTimezone)) {
@@ -849,7 +862,7 @@ void WeatherRefreshWorker() {
                 intervalMinutes != 30 && intervalMinutes != 60) intervalMinutes = 15;
             const bool presetTimezoneStillMissing =
                 g_syncMode.load() == 1 && g_syncClock.load() &&
-                !g_presetTimezoneReady.load();
+                !IsPresetTimezoneReadyForCurrentLocation();
             if (attemptedFetch && (!fetchSucceeded || presetTimezoneStillMissing)) {
                 ++consecutiveFailures;
                 // A weather-only fallback may succeed without returning a
