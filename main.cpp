@@ -141,6 +141,7 @@ uintptr_t g_game = 0;
 std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
 std::atomic<int> g_pendingWeather{-1};
 std::atomic<int> g_lastClockLogStamp{-1};
+std::atomic<int64_t> g_lastClockErrorLogMs{0};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<int> g_lastGtaWeather{-1};
 std::atomic<int> g_weatherTransitionTarget{-1};
@@ -679,9 +680,23 @@ void SyncClock() {
 
     uint8_t hour = 0, minute = 0, day = 1;
     if (!GetAndroidLocalClock(hour, minute, day)) {
-        RTWError("Could not read local time from Android Calendar.");
+        // ClockUpdate can run every frame. Rate-limit diagnostics so a missing
+        // preset timezone never turns a transient network issue into log I/O
+        // and frame-time overhead on every hook invocation.
+        const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const int64_t previousMs = g_lastClockErrorLogMs.load();
+        if (previousMs == 0 || nowMs - previousMs >= 30000) {
+            g_lastClockErrorLogMs.store(nowMs);
+            if (g_syncMode.load() == 1)
+                RTWInfo("Clock sync is waiting for a valid timezone offset for preset %d.",
+                        g_activePreset.load());
+            else
+                RTWError("Could not read local time from Android Calendar.");
+        }
         return;
     }
+    g_lastClockErrorLogMs.store(0);
 
     // GTA scripts can overwrite the hour during Wanted/Busted respawn flows
     // without changing the real minute. Re-assert the device clock on EVERY
