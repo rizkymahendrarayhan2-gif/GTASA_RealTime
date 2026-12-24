@@ -153,6 +153,8 @@ std::atomic<int> g_weatherPrecipitationTenths{0};
 std::atomic<int> g_weatherCloudCover{0};
 std::atomic<int> g_weatherWindSpeed{0};
 std::atomic<bool> g_weatherWorkerStarted{false};
+std::atomic<bool> g_clockHookInstalled{false};
+std::atomic<bool> g_weatherFunctionReady{false};
 std::atomic<bool> g_weatherRefreshRequested{false};
 std::atomic<int> g_syncMode{0}; // 0=DEVICE, 1=LOCATION_PRESET
 std::atomic<int> g_activePreset{1};
@@ -676,7 +678,7 @@ bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
 
 void SyncClock() {
 #if defined(AML64)
-    if (!g_enabled || !g_syncClock || !g_game) return;
+    if (!g_enabled || !g_syncClock || !g_game || !g_clockHookInstalled.load()) return;
 
     uint8_t hour = 0, minute = 0, day = 1;
     if (!GetAndroidLocalClock(hour, minute, day)) {
@@ -734,6 +736,20 @@ bool FetchWeatherCode(int& code) {
             RTWError("Preset %d has invalid coordinates. Check Latitude and Longitude in the RealTime World INI.",requestPreset);
         return false;
     }
+    // Timezone lookup is independent from weather lookup. Previously this
+    // fallback was reached only after at least one weather provider returned
+    // data, so simultaneous weather-provider failures left preset clock sync
+    // waiting forever even when the timezone service itself was reachable.
+    if (requestMode == 1 && g_syncClock.load() &&
+        !IsPresetTimezoneReadyForCurrentLocation()) {
+        if (!FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration))
+            RTWInfo("Independent timezone lookup failed; Open-Meteo response may still provide the UTC offset.");
+    }
+    if (requestGeneration != g_locationConfigGeneration.load()) {
+        RTWInfo("Discarding location request because the active preset changed before weather lookup.");
+        return false;
+    }
+
     char url[768], response[8192]{};
     std::snprintf(url, sizeof(url),
         "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,uv_index,is_day&daily=weather_code,precipitation_probability_max,temperature_2m_max,temperature_2m_min,uv_index_max,sunrise,sunset&forecast_days=1&timezone=auto",
@@ -741,6 +757,7 @@ bool FetchWeatherCode(int& code) {
     // Network I/O runs only on the dedicated worker, never in the game hook.
     bool downloaded = aml->DownloadFileToData(url, response, sizeof(response));
     if (!downloaded) {
+        RTWInfo("Open-Meteo download failed; trying wttr.in weather fallback.");
         // Independent no-key fallback provider. wttr.in returns a WMO-like
         // weatherCode; intensity fields remain conservative when unavailable.
         char fallbackUrl[256], fallback[4096]{};
@@ -790,14 +807,13 @@ bool FetchWeatherCode(int& code) {
                     g_weatherPrecipitationTenths.store(0);
                     g_weatherCloudCover.store(50);
                     g_weatherWindSpeed.store(0);
-                    if(requestMode==1) {
-                        SavePresetWeatherCache(requestPreset,code,0,50,0);
-                        if (g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation())
-                            FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
-                    }
+                    if (requestMode == 1)
+                        SavePresetWeatherCache(requestPreset, code, 0, 50, 0);
                     return true;
                 }
             }
+        } else {
+            RTWInfo("wttr.in download failed; no live weather provider returned data.");
         }
         RTWInfo("All weather providers failed; keeping cached weather.");
         return false;
@@ -829,7 +845,7 @@ bool FetchWeatherCode(int& code) {
         }
     }
     if (code < 0) {
-        RTWInfo("Weather response could not be parsed; keeping the last cached weather.");
+        RTWInfo("Open-Meteo response was downloaded but did not contain a valid weather_code; keeping the last cached weather.");
         return false;
     }
     return true;
@@ -963,6 +979,12 @@ void UpdateWeatherTransition() {
     int next = g_weatherTransitionNext.load();
     if (next < 0) return;
     using Fn = void (*)(short);
+    if (!g_weatherFunctionReady.load()) {
+        RTWError("Weather transition stopped: ForceWeatherNow RVA is unavailable for this game library.");
+        g_weatherTransitionTarget.store(-1);
+        g_weatherTransitionNext.store(-1);
+        return;
+    }
     reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(static_cast<short>(next));
     g_lastGtaWeather.store(next);
     g_weatherTransitionLastMs.store(nowMs);
@@ -1068,6 +1090,10 @@ DECL_HOOKv(ClockUpdate) {
                 code, g_weatherPrecipitationTenths.load() / 10.0,
                 g_weatherCloudCover.load(), g_weatherWindSpeed.load());
             if (mappedWeather >= 0) {
+                if (!g_weatherFunctionReady.load()) {
+                    RTWError("Weather apply skipped: ForceWeatherNow RVA is unavailable for this game library.");
+                    return;
+                }
                 reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(mappedWeather);
                 g_lastGtaWeather.store(mappedWeather);
                 g_weatherTransitionTarget.store(-1);
@@ -1325,8 +1351,26 @@ extern "C" void OnAllModsLoaded() {
         (g_syncMode.load() == 1 && g_syncClock.load())))
         StartWeatherRefreshWorker();
 
-    HOOK(ClockUpdate, g_game + kClockUpdateRva);
-    if (g_enabled && g_syncClock) SyncClock();
+    const uintptr_t gameLength = aml->GetLibLength("libGTASA.so");
+    const bool clockRvaInRange = gameLength == 0 ||
+        (kClockUpdateRva < gameLength && kClockUpdateRva + 16 <= gameLength);
+    const bool weatherRvaInRange = gameLength == 0 ||
+        (kForceWeatherNowRva < gameLength && kForceWeatherNowRva + 16 <= gameLength);
+    g_weatherFunctionReady.store(weatherRvaInRange);
+    if (!weatherRvaInRange)
+        RTWError("ForceWeatherNow RVA is outside libGTASA.so; weather application disabled for safety.");
+    if (clockRvaInRange) {
+        const bool hooked = HOOK(ClockUpdate, g_game + kClockUpdateRva);
+        g_clockHookInstalled.store(hooked && ClockUpdate != nullptr);
+        if (!g_clockHookInstalled.load())
+            RTWError("ClockUpdate hook installation failed; clock sync is disabled to avoid unsafe direct calls.");
+        else
+            RTWInfo("ClockUpdate hook installed.");
+    } else {
+        g_clockHookInstalled.store(false);
+        RTWError("ClockUpdate RVA is outside libGTASA.so; clock sync disabled for safety.");
+    }
+    if (g_enabled && g_syncClock && g_clockHookInstalled.load()) SyncClock();
     RTWInfo("Diagnostics: mode=%s, active preset=%d, enabled=%d, sync-time=%d, sync-weather=%d.",
         g_syncMode.load() == 1 ? "LOCATION_PRESET" : "DEVICE",
         g_activePreset.load(), g_enabled.load() ? 1 : 0,
