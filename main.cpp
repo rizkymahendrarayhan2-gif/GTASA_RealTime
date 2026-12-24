@@ -401,7 +401,8 @@ void SavePresetTimezoneOffset(int preset, int seconds,
     RTWInfo("Active preset %d timezone offset activated (%d seconds).", preset, seconds);
 }
 
-bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,\n                                  unsigned int requestGeneration) {
+bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
+                                  unsigned int requestGeneration) {
     if (!aml || preset < 1 || preset > 10 ||
         !ValidCoordinates(lat, lon)) return false;
     char url[320], response[4096]{};
@@ -763,8 +764,8 @@ bool FetchWeatherCode(int& code) {
                     g_weatherWindSpeed.store(0);
                     if(requestMode==1) {
                         SavePresetWeatherCache(requestPreset,code,0,50,0);
-                        if (!g_presetTimezoneReady.load())
-                            FetchTimezoneOffsetFallback(requestPreset, lat, lon);
+                        if (g_syncClock.load() && !g_presetTimezoneReady.load())
+                            FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
                     }
                     return true;
                 }
@@ -795,8 +796,8 @@ bool FetchWeatherCode(int& code) {
         if (ReadJsonDouble(response, "utc_offset_seconds", offsetValue) &&
             offsetValue >= -43200.0 && offsetValue <= 50400.0) {
             SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue), requestGeneration);
-        } else if (!g_presetTimezoneReady.load()) {
-            FetchTimezoneOffsetFallback(requestPreset, lat, lon);
+        } else if (g_syncClock.load() && !g_presetTimezoneReady.load()) {
+            FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
         }
     }
     if (code < 0) {
