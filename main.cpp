@@ -373,20 +373,35 @@ bool ReadJsonDoubleInObject(const char* json, const char* objectKey,
     return end != p && end <= endObject;
 }
 
-void SavePresetTimezoneOffset(int preset, int seconds) {
+void SavePresetTimezoneOffset(int preset, int seconds,
+                              unsigned int requestGeneration) {
     if (!aml || preset < 1 || preset > 10 ||
         seconds < -43200 || seconds > 50400) return;
-    g_presetUtcOffset.store(seconds);
-    g_presetTimezoneReady.store(true);
+
+    // Persist under the preset that initiated the request. A delayed response
+    // must never replace the active preset's in-memory timezone offset.
     char offsetKey[64], timestampKey[64];
     std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
     std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
     aml->MLSSetInt(offsetKey, seconds);
     aml->MLSSetInt(timestampKey, static_cast<int32_t>(std::time(nullptr)));
     aml->MLSSaveFile();
+
+    const bool stillCurrent =
+        requestGeneration == g_locationConfigGeneration.load() &&
+        g_syncMode.load() == 1 &&
+        g_activePreset.load() == preset;
+    if (!stillCurrent) {
+        RTWInfo("Timezone result for preset %d cached but not activated because the active location changed.", preset);
+        return;
+    }
+
+    g_presetUtcOffset.store(seconds);
+    g_presetTimezoneReady.store(true);
+    RTWInfo("Active preset %d timezone offset activated (%d seconds).", preset, seconds);
 }
 
-bool FetchTimezoneOffsetFallback(int preset, double lat, double lon) {
+bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,\n                                  unsigned int requestGeneration) {
     if (!aml || preset < 1 || preset > 10 ||
         !ValidCoordinates(lat, lon)) return false;
     char url[320], response[4096]{};
@@ -423,7 +438,7 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon) {
         return false;
     }
     const int seconds = static_cast<int>(offsetValue);
-    SavePresetTimezoneOffset(preset, seconds);
+    SavePresetTimezoneOffset(preset, seconds, requestGeneration);
     RTWInfo("Preset %d timezone obtained from TimeAPI.io (UTC offset %d seconds).",
             preset, seconds);
     return true;
@@ -779,7 +794,7 @@ bool FetchWeatherCode(int& code) {
         double offsetValue = 0.0;
         if (ReadJsonDouble(response, "utc_offset_seconds", offsetValue) &&
             offsetValue >= -43200.0 && offsetValue <= 50400.0) {
-            SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue));
+            SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue), requestGeneration);
         } else if (!g_presetTimezoneReady.load()) {
             FetchTimezoneOffsetFallback(requestPreset, lat, lon);
         }
