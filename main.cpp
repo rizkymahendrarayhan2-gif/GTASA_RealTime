@@ -1255,6 +1255,11 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         case ToggleSetting::Enable:
             g_enabled = enabled;
             aml->MLSSetInt("RTWEnabled", g_enabled ? 1 : 0);
+            if (enabled) {
+                // The worker may already be alive but sleeping until its next
+                // scheduled refresh. Re-enabling must wake it immediately.
+                g_weatherRefreshRequested.store(true);
+            }
             if (!enabled) {
                 g_pendingWeather.store(-1);
                 g_weatherTransitionTarget.store(-1);
@@ -1265,10 +1270,21 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         case ToggleSetting::SyncClock:
             g_syncClock = enabled;
             aml->MLSSetInt("RTWSyncClock", g_syncClock ? 1 : 0);
+            if (enabled && g_syncMode.load() == 1) {
+                // Restore the selected preset's valid cached offset first,
+                // then request an immediate online refresh if it is stale/missing.
+                g_presetTimezoneReady.store(false);
+                RestorePresetTimezone(g_activePreset.load());
+                g_weatherRefreshRequested.store(true);
+            }
             break;
         case ToggleSetting::SyncWeather:
             g_syncWeather = enabled;
             aml->MLSSetInt("RTWSyncWeather", g_syncWeather ? 1 : 0);
+            if (enabled) {
+                // Do not wait for the previous refresh interval after enabling.
+                g_weatherRefreshRequested.store(true);
+            }
             if (!g_syncWeather) {
                 g_pendingWeather.store(-1);
                 g_weatherTransitionTarget.store(-1);
