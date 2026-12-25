@@ -306,16 +306,18 @@ bool IsPresetTimezoneReadyForCurrentLocation() {
 
 bool RestorePresetTimezone(int preset) {
     if (!aml || preset < 1 || preset > 10) return false;
-    char offsetKey[64], timestampKey[64];
+    char offsetKey[64], timestampKey[64], latitudeKey[64], longitudeKey[64];
     std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
     std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
+    std::snprintf(latitudeKey, sizeof(latitudeKey), "rtw_preset_timezone_lat_e5_%d", preset);
+    std::snprintf(longitudeKey, sizeof(longitudeKey), "rtw_preset_timezone_lon_e5_%d", preset);
     int32_t offset = 0, timestamp = 0, cachedLatE5 = 0, cachedLonE5 = 0;
     double currentLat = 0.0, currentLon = 0.0;
     if (!GetPresetCoordinates(preset, currentLat, currentLon) ||
         !aml->MLSGetInt(offsetKey, &offset) ||
         !aml->MLSGetInt(timestampKey, &timestamp) ||
-        !aml->MLSGetInt((std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_timezone_lat_e5_%d", preset), offsetKey), &cachedLatE5) ||
-        !aml->MLSGetInt((std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_lon_e5_%d", preset), timestampKey), &cachedLonE5) ||
+        !aml->MLSGetInt(latitudeKey, &cachedLatE5) ||
+        !aml->MLSGetInt(longitudeKey, &cachedLonE5) ||
         offset < -43200 || offset > 50400 || timestamp <= 0 ||
         cachedLatE5 != static_cast<int32_t>(std::lround(currentLat * 100000.0)) ||
         cachedLonE5 != static_cast<int32_t>(std::lround(currentLon * 100000.0))) {
@@ -1320,7 +1322,11 @@ extern "C" void OnAllModsLoaded() {
     }
 
     g_game = aml->GetLib("libGTASA.so");
-    if (!g_game) { RTWError("libGTASA.so not found."); return; }
+    if (!g_game) {
+        g_allModsInitialized.store(false);
+        RTWError("libGTASA.so not found; initialization may be retried when AML invokes the callback again.");
+        return;
+    }
 
     g_enabled = cfg ? cfg->GetBool("Enabled", true, kSettings) : true;
     g_syncClock = cfg ? cfg->GetBool("SyncClock", true, kSettings) : true;
