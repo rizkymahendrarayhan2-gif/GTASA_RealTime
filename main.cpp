@@ -194,7 +194,7 @@ ISAUtils* sautils = nullptr;
 
 // Wake the single scheduler immediately without polling every frame/second.
 void RequestWeatherRefresh() {
-    RequestWeatherRefresh();
+    g_weatherRefreshRequested.store(true);
     g_refreshWaitCv.notify_one();
 }
 
