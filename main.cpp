@@ -1020,6 +1020,19 @@ bool FetchWeatherCode(int& code) {
         RTWInfo("Discarding weather response for an outdated location or sync mode.");
         return false;
     }
+    // Preserve the timezone result even if the weather payload's current
+    // condition is malformed and the wttr.in fallback must supply the code.
+    if (requestMode == 1) {
+        double offsetValue = 0.0;
+        if (ReadJsonDouble(response, "utc_offset_seconds", offsetValue) &&
+            std::isfinite(offsetValue) &&
+            offsetValue >= -43200.0 && offsetValue <= 50400.0) {
+            SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue),
+                                     requestGeneration, lat, lon);
+        } else if (g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation()) {
+            FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
+        }
+    }
     UpdateAstronomyAndForecast(response, lat, lon);
     code = ReadWeatherCode(response);
     if (code < 0) {
@@ -1040,16 +1053,6 @@ bool FetchWeatherCode(int& code) {
     g_weatherPrecipitationTenths.store(static_cast<int>(std::lround(precipitation * 10.0)));
     g_weatherCloudCover.store(static_cast<int>(std::lround(cloudCover)));
     g_weatherWindSpeed.store(static_cast<int>(std::lround(windSpeed)));
-    if (requestMode == 1) {
-        double offsetValue = 0.0;
-        if (ReadJsonDouble(response, "utc_offset_seconds", offsetValue) &&
-            std::isfinite(offsetValue) &&
-            offsetValue >= -43200.0 && offsetValue <= 50400.0) {
-            SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue), requestGeneration, lat, lon);
-        } else if (g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation()) {
-            FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
-        }
-    }
     if (requestMode == 1) {
         SavePresetWeatherCache(requestPreset, code,
             g_weatherPrecipitationTenths.load(),
