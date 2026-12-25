@@ -21,7 +21,7 @@ NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
     ADD_DEPENDENCY_VER(net.rusjj.aml, 1.2)
-    ADD_DEPENDENCY_VER(net.rusjj.gtasa.utils, 1.4.0)
+    ADD_DEPENDENCY_VER(net.rusjj.gtasa.utils, 1.5.1.0)
 END_DEPLIST()
 
 namespace {
