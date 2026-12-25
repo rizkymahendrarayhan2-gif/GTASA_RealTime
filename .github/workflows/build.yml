@@ -48,6 +48,21 @@ jobs:
         run: |
           ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk
 
+      - name: Verify ARM64 ELF output
+        shell: bash
+        run: |
+          set -euo pipefail
+          LIB="libs/arm64-v8a/librealtimeworld64.so"
+          test -s "$LIB"
+          READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -type f -name llvm-readelf -print -quit)"
+          test -n "$READELF"
+          "$READELF" -h "$LIB" | tee /tmp/realtimeworld-elf-header.txt
+          grep -q "AArch64" /tmp/realtimeworld-elf-header.txt
+          "$READELF" -d "$LIB" | tee /tmp/realtimeworld-elf-dynamic.txt
+          grep -q "librealtimeworld64.so" /tmp/realtimeworld-elf-dynamic.txt
+          sha256sum "$LIB"
+          stat -c "Verified .so size: %s bytes" "$LIB"
+
       - name: Upload compiled libraries
         uses: actions/upload-artifact@v4
         with:
