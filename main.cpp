@@ -18,7 +18,7 @@
 #include <sys/stat.h>
 #include <thread>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.3, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.4, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
