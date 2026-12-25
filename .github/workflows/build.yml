@@ -63,6 +63,14 @@ jobs:
           grep -q "AArch64" /tmp/realtimeworld-elf-header.txt
           "$READELF" -d "$LIB" | tee /tmp/realtimeworld-elf-dynamic.txt
           grep -q "librealtimeworld64.so" /tmp/realtimeworld-elf-dynamic.txt
+          # Hidden visibility must not hide AML's required C entry points.
+          "$READELF" --dyn-syms "$LIB" | tee /tmp/realtimeworld-dynsyms.txt
+          for symbol in __GetModInfo __INeedASpecificGame __GetDepsList OnModLoad OnAllModsLoaded; do
+            if ! grep -Eq "GLOBAL[[:space:]]+DEFAULT[[:space:]]+.* ${symbol}$" /tmp/realtimeworld-dynsyms.txt; then
+              echo "Required AML export is missing or not globally visible: ${symbol}"
+              exit 1
+            fi
+          done
           sha256sum "$LIB"
           stat -c "Verified .so size: %s bytes" "$LIB"
 
