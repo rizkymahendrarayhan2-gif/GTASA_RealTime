@@ -16,7 +16,7 @@
 #include <sys/stat.h>
 #include <thread>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.2, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.3, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -918,16 +918,14 @@ bool FetchWeatherCode(int& code) {
     // data, so simultaneous weather-provider failures left preset clock sync
     // waiting forever even when the timezone service itself was reachable.
     if (requestMode == 1 && g_syncClock.load() &&
+        !g_syncWeather.load() &&
         !IsPresetTimezoneReadyForCurrentLocation()) {
-        if (!FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration)) {
-            // When weather synchronization is disabled there will be no full
-            // weather response to supply Open-Meteo's utc_offset_seconds.
-            // Request a minimal timezone-bearing response instead.
-            if (!g_syncWeather.load())
-                FetchOpenMeteoTimezoneOnly(requestPreset, lat, lon, requestGeneration);
-            else
-                RTWInfo("Independent timezone lookup failed; the full Open-Meteo weather response may still provide the UTC offset.");
-        }
+        // With weather sync disabled, resolve the timezone independently.
+        // When weather sync is enabled, the full Open-Meteo request below
+        // already returns utc_offset_seconds, so avoid a serial TimeAPI
+        // request that delays the first gameplay clock correction.
+        if (!FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration))
+            FetchOpenMeteoTimezoneOnly(requestPreset, lat, lon, requestGeneration);
     }
     if (requestGeneration != g_locationConfigGeneration.load()) {
         RTWInfo("Discarding location request because the active preset changed before weather lookup.");
@@ -1012,6 +1010,13 @@ bool FetchWeatherCode(int& code) {
     const bool downloaded = aml->DownloadFileToData(url, response, sizeof(response));
     if (!downloaded) {
         RTWInfo("Open-Meteo download failed; trying wttr.in weather fallback.");
+        if (requestMode == 1 && g_syncClock.load() &&
+            !IsPresetTimezoneReadyForCurrentLocation()) {
+            // Weather is unavailable, so try the independent timezone service
+            // only after the combined request failed. This keeps the normal
+            // startup path to one network request while preserving a fallback.
+            FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
+        }
         if (tryWttrFallback()) return true;
         RTWInfo("All weather providers failed; keeping cached weather.");
         return false;
