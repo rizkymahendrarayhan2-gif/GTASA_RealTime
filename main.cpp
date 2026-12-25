@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cstdarg>
 #include <mutex>
+#include <condition_variable>
+#include <random>
 #include <sys/stat.h>
 #include <thread>
 
@@ -178,6 +180,8 @@ std::atomic<bool> g_clockHookInstalled{false};
 std::atomic<bool> g_allModsInitialized{false};
 std::atomic<bool> g_weatherFunctionReady{false};
 std::atomic<bool> g_weatherRefreshRequested{false};
+std::mutex g_refreshWaitMutex;
+std::condition_variable g_refreshWaitCv;
 std::atomic<int> g_syncMode{0}; // 0=DEVICE, 1=LOCATION_PRESET
 std::atomic<int> g_activePreset{1};
 std::atomic<int> g_weatherRefreshIntervalMinutes{15};
@@ -187,6 +191,12 @@ std::atomic<bool> g_presetTimezoneReady{false};
 std::atomic<unsigned int> g_presetTimezoneGeneration{0};
 std::atomic<int> g_presetTimezonePreset{0};
 ISAUtils* sautils = nullptr;
+
+// Wake the single scheduler immediately without polling every frame/second.
+void RequestWeatherRefresh() {
+    RequestWeatherRefresh();
+    g_refreshWaitCv.notify_one();
+}
 
 enum class ToggleSetting : intptr_t {
     Enable = 0,
@@ -1073,78 +1083,96 @@ bool FetchWeatherCode(int& code) {
 void BeginWeatherTransition(int weatherCode);
 
 void WeatherRefreshWorker() {
-    int secondsUntilRefresh = 0; // Fetch once immediately after startup.
     int consecutiveFailures = 0;
-    RTWInfo("Weather auto-refresh worker started.");
+    std::mt19937 jitter(static_cast<unsigned int>(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto nextRefresh = std::chrono::steady_clock::now(); // First fetch immediately.
+    RTWInfo("Adaptive sync scheduler started; initial prefetch requested during AML initialization.");
+
     for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(g_refreshWaitMutex);
+            // Sleep until a scheduled refresh or an explicit settings/preset change.
+            // This replaces the old one-second polling loop.
+            g_refreshWaitCv.wait_until(lock, nextRefresh, [] {
+                return g_weatherRefreshRequested.load();
+            });
+        }
+
         const bool requested = g_weatherRefreshRequested.exchange(false);
-        if (requested || secondsUntilRefresh <= 0) {
-            const bool needWeather = g_syncWeather.load();
-            const bool needPresetTimezone = g_syncMode.load() == 1 &&
-                g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation();
-            bool attemptedFetch = false;
-            bool fetchSucceeded = false;
-            if (g_enabled.load() && (needWeather || needPresetTimezone)) {
-                attemptedFetch = true;
-                const unsigned int fetchGeneration = g_locationConfigGeneration.load();
-                int code = -1;
-                fetchSucceeded = FetchWeatherCode(code);
-                // A preset/mode change can happen after FetchWeatherCode's own
-                // response validation but before the worker queues an update.
-                // Never apply weather from an obsolete request generation.
-                if (fetchGeneration != g_locationConfigGeneration.load()) {
-                    RTWInfo("Discarding completed weather/timezone work for an outdated location generation.");
-                    fetchSucceeded = false;
-                }
-                if (fetchSucceeded && needWeather && g_syncWeather.load()) {
-                    g_lastWeatherCode.store(code);
-                    const short mappedWeather = ToGtaWeather(
-                        code, g_weatherPrecipitationTenths.load() / 10.0,
-                        g_weatherCloudCover.load(), g_weatherWindSpeed.load());
-                    if (mappedWeather < 0) {
-                        RTWError("Refusing unsupported WMO code %d.",code);
-                    } else if (g_lastGtaWeather.load() != mappedWeather) {
-                        BeginWeatherTransition(code);
-                        RTWInfo("Weather conditions changed; staged GTA weather %d queued (WMO %d).",
-                                     mappedWeather, code);
-                    } else {
-                        RTWInfo("Mapped GTA weather unchanged; no in-game update needed.");
-                    }
-                }
+        const bool scheduleDue = std::chrono::steady_clock::now() >= nextRefresh;
+        if (!requested && !scheduleDue) continue;
+
+        const bool needWeather = g_syncWeather.load();
+        const bool needPresetTimezone = g_syncMode.load() == 1 &&
+            g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation();
+        bool attemptedFetch = false;
+        bool fetchSucceeded = false;
+
+        if (g_enabled.load() && (needWeather || needPresetTimezone)) {
+            attemptedFetch = true;
+            const unsigned int fetchGeneration = g_locationConfigGeneration.load();
+            int code = -1;
+            fetchSucceeded = FetchWeatherCode(code);
+
+            // A preset/mode change can happen after response validation but before
+            // queueing. Never apply results from an obsolete generation.
+            if (fetchGeneration != g_locationConfigGeneration.load()) {
+                RTWInfo("Discarding completed sync work for an outdated location generation.");
+                fetchSucceeded = false;
             }
-            int intervalMinutes = g_weatherRefreshIntervalMinutes.load();
-            if (intervalMinutes != 5 && intervalMinutes != 15 &&
-                intervalMinutes != 30 && intervalMinutes != 60) intervalMinutes = 15;
-            const bool presetTimezoneStillMissing =
-                g_syncMode.load() == 1 && g_syncClock.load() &&
-                !IsPresetTimezoneReadyForCurrentLocation();
-            if (attemptedFetch && (!fetchSucceeded || presetTimezoneStillMissing)) {
-                ++consecutiveFailures;
-                // A weather-only fallback may succeed without returning a
-                // timezone offset. Keep retrying until preset clock sync has
-                // a valid offset instead of waiting the full refresh interval.
-                const int retryDelays[] = {60, 120, 240, 480, 900};
-                const int retryIndex = consecutiveFailures <= 5
-                    ? consecutiveFailures - 1 : 4;
-                secondsUntilRefresh = retryDelays[retryIndex];
-                if (presetTimezoneStillMissing && fetchSucceeded) {
-                    RTWInfo("Weather fetched, but preset timezone is still unavailable; retry scheduled in %d seconds.",
-                            secondsUntilRefresh);
+
+            if (fetchSucceeded && needWeather && g_syncWeather.load()) {
+                g_lastWeatherCode.store(code);
+                const short mappedWeather = ToGtaWeather(
+                    code, g_weatherPrecipitationTenths.load() / 10.0,
+                    g_weatherCloudCover.load(), g_weatherWindSpeed.load());
+                if (mappedWeather < 0) {
+                    RTWError("Refusing unsupported WMO code %d.", code);
+                } else if (g_lastGtaWeather.load() != mappedWeather) {
+                    BeginWeatherTransition(code);
+                    RTWInfo("Validated weather update queued (GTA %d, WMO %d).",
+                            mappedWeather, code);
                 } else {
-                    RTWInfo("Weather fetch failed; retry scheduled in %d seconds (failure %d).",
-                            secondsUntilRefresh, consecutiveFailures);
+                    RTWInfo("Mapped GTA weather unchanged; no in-game update needed.");
                 }
-            } else {
-                if (fetchSucceeded) consecutiveFailures = 0;
-                secondsUntilRefresh = intervalMinutes * 60;
             }
         }
-        // Short polling interval lets mode/preset changes request an immediate refresh.
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-        if (secondsUntilRefresh > 0) --secondsUntilRefresh;
+
+        int intervalMinutes = g_weatherRefreshIntervalMinutes.load();
+        if (intervalMinutes != 5 && intervalMinutes != 15 &&
+            intervalMinutes != 30 && intervalMinutes != 60) intervalMinutes = 15;
+
+        const bool presetTimezoneStillMissing =
+            g_syncMode.load() == 1 && g_syncClock.load() &&
+            !IsPresetTimezoneReadyForCurrentLocation();
+
+        int delaySeconds = intervalMinutes * 60;
+        if (attemptedFetch && (!fetchSucceeded || presetTimezoneStillMissing)) {
+            ++consecutiveFailures;
+            // Exponential backoff capped at 15 minutes. Add small jitter so
+            // repeated retries do not synchronize into a tight retry pattern.
+            const int retryDelays[] = {60, 120, 240, 480, 900};
+            const int retryIndex = std::min(consecutiveFailures - 1, 4);
+            const int baseDelay = retryDelays[retryIndex];
+            std::uniform_int_distribution<int> jitterPercent(-10, 10);
+            delaySeconds = std::max(30, baseDelay +
+                (baseDelay * jitterPercent(jitter)) / 100);
+            if (presetTimezoneStillMissing && fetchSucceeded) {
+                RTWInfo("Weather fetched but timezone is still unavailable; retry in about %d seconds.",
+                        delaySeconds);
+            } else {
+                RTWInfo("Sync request failed; adaptive retry %d scheduled in about %d seconds.",
+                        consecutiveFailures, delaySeconds);
+            }
+        } else if (fetchSucceeded) {
+            consecutiveFailures = 0;
+        }
+
+        nextRefresh = std::chrono::steady_clock::now() +
+                      std::chrono::seconds(delaySeconds);
     }
 }
-
 
 // Weather transitions use only the five GTA weather IDs already verified by
 // this plugin. This is a staged transition (not engine-level interpolation).
@@ -1351,9 +1379,17 @@ void QueueCachedWeather(){
   bool has=RTWMLSGetInt("cached_weather_timestamp",&ts);std::time_t now=std::time(nullptr);
   age=has&&ts>0&&now>=ts?(long long)now-ts:-1;
  }
+ // Cache is a temporary offline fallback, not a substitute for current
+ // weather indefinitely. Unknown timestamps are rejected rather than treated
+ // as fresh; valid data up to 24 hours old may bridge a slow/offline startup.
+ if (age < 0 || age > 24LL * 3600LL) {
+  RTWInfo("Weather cache rejected: timestamp unknown or older than 24 hours (age %lld minutes).",
+          age >= 0 ? age / 60 : -1LL);
+  return;
+ }
  g_lastWeatherCode.store(cached);g_pendingWeather.store(cached);
- RTWInfo("Cached WMO %d queued for %s; age %lld minutes.",cached,g_syncMode.load()==1?"active preset":"device location",age>=0?age/60:-1LL);
- if(age>7LL*86400LL)RTWInfo("Weather cache exceeds seven days; fallback only.");
+ RTWInfo("Fresh-enough cached WMO %d queued for %s; age %lld minutes.",
+         cached,g_syncMode.load()==1?"active preset":"device location",age/60);
 }
 void OnToggleChanged(int oldValue, int newValue, void* data) {
     const auto setting = static_cast<ToggleSetting>(reinterpret_cast<intptr_t>(data));
@@ -1366,7 +1402,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             if (enabled) {
                 // The worker may already be alive but sleeping until its next
                 // scheduled refresh. Re-enabling must wake it immediately.
-                g_weatherRefreshRequested.store(true);
+                RequestWeatherRefresh();
             }
             if (!enabled) {
                 g_pendingWeather.store(-1);
@@ -1383,7 +1419,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
                 // then request an immediate online refresh if it is stale/missing.
                 g_presetTimezoneReady.store(false);
                 RestorePresetTimezone(g_activePreset.load());
-                g_weatherRefreshRequested.store(true);
+                RequestWeatherRefresh();
             }
             break;
         case ToggleSetting::SyncWeather:
@@ -1391,7 +1427,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             RTWMLSSetInt("RTWSyncWeather", g_syncWeather ? 1 : 0);
             if (enabled) {
                 // Do not wait for the previous refresh interval after enabling.
-                g_weatherRefreshRequested.store(true);
+                RequestWeatherRefresh();
             }
             if (!g_syncWeather) {
                 g_pendingWeather.store(-1);
@@ -1418,7 +1454,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             g_presetTimezoneReady.store(false);
             if (newValue == 1 && g_syncClock.load())
                 RestorePresetTimezone(g_activePreset.load());
-            g_weatherRefreshRequested.store(true);
+            RequestWeatherRefresh();
             break;
         }
         case ToggleSetting::ActivePreset: {
@@ -1440,7 +1476,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             g_presetTimezoneReady.store(false);
             if (g_syncMode.load() == 1 && g_syncClock.load())
                 RestorePresetTimezone(preset);
-            g_weatherRefreshRequested.store(true);
+            RequestWeatherRefresh();
             break;
         }
         case ToggleSetting::RefreshInterval: {
@@ -1449,7 +1485,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             const int minutes = intervals[index];
             g_weatherRefreshIntervalMinutes.store(minutes);
             SaveConfigInt("WeatherRefreshIntervalMinutes", minutes, kSettings);
-            g_weatherRefreshRequested.store(true);
+            RequestWeatherRefresh();
             break;
         }
     }
