@@ -16,6 +16,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: RusJJ/AndroidModLoader
+          ref: 69451dcf99c00b25a666e40cebf990551bb6d145
           path: external/AndroidModLoader
 
       - name: Install Android NDK
