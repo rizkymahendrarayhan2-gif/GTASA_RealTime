@@ -408,12 +408,40 @@ bool GetDeviceCoordinates(double& lat, double& lon) {
     return false;
 }
 
-int ReadWeatherCode(const char* json) {
-    const char* p = json ? std::strstr(json, "\"weather_code\"") : nullptr;
-    if (!p || !(p = std::strchr(p, ':'))) return -1;
+bool ReadJsonIntInObject(const char* json, const char* objectKey,
+                         const char* key, int& value) {
+    if (!json || !objectKey || !key) return false;
+    char objectToken[80], token[64];
+    std::snprintf(objectToken, sizeof(objectToken), "\"%s\"", objectKey);
+    std::snprintf(token, sizeof(token), "\"%s\"", key);
+    const char* object = std::strstr(json, objectToken);
+    if (!object) return false;
+    const char* begin = std::strchr(object, '{');
+    if (!begin) return false;
+    const char* endObject = std::strchr(begin, '}');
+    if (!endObject) return false;
+    const char* p = std::strstr(begin, token);
+    if (!p || p >= endObject || !(p = std::strchr(p, ':')) || p >= endObject)
+        return false;
     ++p;
-    while (*p == ' ' || *p == '\t') ++p;
-    return (*p >= '0' && *p <= '9') ? std::atoi(p) : -1;
+    while (p < endObject && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    if (p >= endObject || (*p != '-' && (*p < '0' || *p > '9'))) return false;
+    char* end = nullptr;
+    const long parsed = std::strtol(p, &end, 10);
+    if (end == p || end > endObject || parsed < -2147483647L - 1L ||
+        parsed > 2147483647L) return false;
+    if (end < endObject && *end != ',' && *end != '}' &&
+        *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n')
+        return false;
+    value = static_cast<int>(parsed);
+    return true;
+}
+
+int ReadWeatherCode(const char* json) {
+    int code = -1;
+    if (!ReadJsonIntInObject(json, "current", "weather_code", code) ||
+        code < 0 || code > 99) return -1;
+    return code;
 }
 
 bool ReadJsonDouble(const char* json, const char* key, double& value) {
@@ -714,19 +742,19 @@ void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
     RTWInfo("Moon data: phase=%d/8, age=%.1f days, illumination=%.0f%% (approximate).",moon,moonAge,moonLight);
     // Current-condition telemetry is stored as scaled integers to keep MLS portable.
     double currentValue = 0.0;
-    if (ReadJsonDouble(response, "temperature_2m", currentValue))
+    if (ReadJsonDoubleInObject(response, "current", "temperature_2m", currentValue))
         RTWMLSSetInt("rtw_current_temp_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
-    if (ReadJsonDouble(response, "apparent_temperature", currentValue))
+    if (ReadJsonDoubleInObject(response, "current", "apparent_temperature", currentValue))
         RTWMLSSetInt("rtw_current_apparent_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
-    if (ReadJsonDouble(response, "relative_humidity_2m", currentValue))
+    if (ReadJsonDoubleInObject(response, "current", "relative_humidity_2m", currentValue))
         RTWMLSSetInt("rtw_current_humidity", static_cast<int32_t>(std::lround(currentValue)));
-    if (ReadJsonDouble(response, "pressure_msl", currentValue))
+    if (ReadJsonDoubleInObject(response, "current", "pressure_msl", currentValue))
         RTWMLSSetInt("rtw_current_pressure_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
-    if (ReadJsonDouble(response, "wind_direction_10m", currentValue))
+    if (ReadJsonDoubleInObject(response, "current", "wind_direction_10m", currentValue))
         RTWMLSSetInt("rtw_current_wind_direction", static_cast<int32_t>(std::lround(currentValue)));
-    if (ReadJsonDouble(response, "uv_index", currentValue))
+    if (ReadJsonDoubleInObject(response, "current", "uv_index", currentValue))
         RTWMLSSetInt("rtw_current_uv_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
-    if (ReadJsonDouble(response, "is_day", currentValue))
+    if (ReadJsonDoubleInObject(response, "current", "is_day", currentValue))
         RTWMLSSetInt("rtw_current_is_day", currentValue >= 0.5 ? 1 : 0);
     RTWMLSSetInt("rtw_current_metrics_timestamp", static_cast<int32_t>(now));
 
@@ -871,16 +899,80 @@ bool FetchWeatherCode(int& code) {
         "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,uv_index,is_day&daily=weather_code,precipitation_probability_max,temperature_2m_max,temperature_2m_min,uv_index_max,sunrise,sunset&forecast_days=1&timezone=auto",
         lat, lon);
     // Network I/O runs only on the dedicated worker, never in the game hook.
-    bool downloaded = aml->DownloadFileToData(url, response, sizeof(response));
-    if (!downloaded) {
-        RTWInfo("Open-Meteo download failed; trying wttr.in weather fallback.");
-        // Independent no-key fallback provider. wttr.in returns a WMO-like
-        // weatherCode; intensity fields remain conservative when unavailable.
+    // A successful HTTP download is not sufficient: validate the JSON payload,
+    // and use wttr.in if Open-Meteo returns an error page or an unexpected schema.
+    auto tryWttrFallback = [&]() -> bool {
         char fallbackUrl[256], fallback[16384]{};
         std::snprintf(fallbackUrl, sizeof(fallbackUrl),
                       "https://wttr.in/%.4f,%.4f?format=j1", lat, lon);
-        if (aml->DownloadFileToData(fallbackUrl, fallback, sizeof(fallback))) {
-            if (requestGeneration != g_locationConfigGeneration.load()) {
+        if (!aml->DownloadFileToData(fallbackUrl, fallback, sizeof(fallback))) {
+            RTWInfo("wttr.in download failed; no live weather provider returned data.");
+            return false;
+        }
+        if (requestGeneration != g_locationConfigGeneration.load() ||
+            requestMode != g_syncMode.load() ||
+            (requestMode == 1 && requestPreset != g_activePreset.load())) {
+            RTWInfo("Discarding wttr.in response for an outdated location.");
+            return false;
+        }
+        const char* p = std::strstr(fallback, "\"weatherCode\"");
+        if (!p || !(p = std::strchr(p, ':'))) {
+            RTWInfo("wttr.in response has no weatherCode field.");
+            return false;
+        }
+        ++p;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        if (*p == '"') ++p;
+        if (*p < '0' || *p > '9') {
+            RTWInfo("wttr.in returned a non-numeric weatherCode.");
+            return false;
+        }
+        char* codeEnd = nullptr;
+        const long wttrCode = std::strtol(p, &codeEnd, 10);
+        if (codeEnd == p || wttrCode < 0 || wttrCode > 999 ||
+            (*codeEnd != '"' && *codeEnd != ',' && *codeEnd != '}' &&
+             *codeEnd != ' ' && *codeEnd != '\t' && *codeEnd != '\r' &&
+             *codeEnd != '\n')) {
+            RTWInfo("wttr.in returned an invalid or out-of-range weatherCode.");
+            return false;
+        }
+        switch (static_cast<int>(wttrCode)) {
+            case 113: code = 0; break;
+            case 116: code = 2; break;
+            case 119: case 122: code = 3; break;
+            case 143: case 248: case 260: code = 45; break;
+            case 176: case 263: case 266: case 293: case 296:
+            case 353: case 356: code = 61; break;
+            case 299: case 302: case 305: case 308: case 311:
+            case 314: case 317: case 350: case 362: case 365:
+            case 374: case 377: code = 65; break;
+            case 179: case 182: case 185: case 227: case 230:
+            case 323: case 326: case 329: case 332: case 335:
+            case 338: case 368: case 371: code = 71; break;
+            case 200: code = 95; break;
+            default: code = -1; break;
+        }
+        if (code < 0 || code > 99) {
+            RTWInfo("wttr.in weatherCode %ld has no supported WMO mapping.", wttrCode);
+            return false;
+        }
+        g_weatherPrecipitationTenths.store(0);
+        g_weatherCloudCover.store(50);
+        g_weatherWindSpeed.store(0);
+        if (requestMode == 1)
+            SavePresetWeatherCache(requestPreset, code, 0, 50, 0, lat, lon);
+        RTWInfo("Weather provider fallback succeeded: wttr.in (mapped WMO %d).", code);
+        return true;
+    };
+
+    const bool downloaded = aml->DownloadFileToData(url, response, sizeof(response));
+    if (!downloaded) {
+        RTWInfo("Open-Meteo download failed; trying wttr.in weather fallback.");
+        if (tryWttrFallback()) return true;
+        RTWInfo("All weather providers failed; keeping cached weather.");
+        return false;
+    }
+    if (requestGeneration != g_locationConfigGeneration.load()) {
                 RTWInfo("Discarding fallback weather response for an outdated location preset.");
                 return false;
             }
@@ -940,10 +1032,16 @@ bool FetchWeatherCode(int& code) {
     }
     UpdateAstronomyAndForecast(response, lat, lon);
     code = ReadWeatherCode(response);
+    if (code < 0) {
+        RTWInfo("Open-Meteo downloaded a response but current.weather_code was missing or invalid; trying wttr.in fallback.");
+        if (tryWttrFallback()) return true;
+        RTWInfo("Open-Meteo and wttr.in responses were unusable; keeping cached weather.");
+        return false;
+    }
     double precipitation = 0.0, cloudCover = 0.0, windSpeed = 0.0;
-    ReadJsonDouble(response, "precipitation", precipitation);
-    ReadJsonDouble(response, "cloud_cover", cloudCover);
-    ReadJsonDouble(response, "wind_speed_10m", windSpeed);
+    ReadJsonDoubleInObject(response, "current", "precipitation", precipitation);
+    ReadJsonDoubleInObject(response, "current", "cloud_cover", cloudCover);
+    ReadJsonDoubleInObject(response, "current", "wind_speed_10m", windSpeed);
     // Bound provider values before converting to integers. This also keeps
     // malformed/extreme JSON from overflowing the game's weather telemetry.
     precipitation = std::max(0.0, std::min(1000.0, precipitation));
@@ -961,10 +1059,6 @@ bool FetchWeatherCode(int& code) {
         } else if (g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation()) {
             FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
         }
-    }
-    if (code < 0) {
-        RTWInfo("Open-Meteo response was downloaded but did not contain a valid weather_code; keeping the last cached weather.");
-        return false;
     }
     if (requestMode == 1) {
         SavePresetWeatherCache(requestPreset, code,
