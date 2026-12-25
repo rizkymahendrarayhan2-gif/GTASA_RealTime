@@ -214,7 +214,9 @@ constexpr uintptr_t kClockUpdateRva = 0x04c20a4;
 }
 
 bool ValidCoordinates(double lat, double lon) {
-    return lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0 &&
+    return std::isfinite(lat) && std::isfinite(lon) &&
+           lat >= -90.0 && lat <= 90.0 &&
+           lon >= -180.0 && lon <= 180.0 &&
            !(lat == 0.0 && lon == 0.0);
 }
 
@@ -520,7 +522,8 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
             found = true;
         }
     }
-    if (!found || offsetValue < -43200.0 || offsetValue > 50400.0) {
+    if (!found || !std::isfinite(offsetValue) ||
+        offsetValue < -43200.0 || offsetValue > 50400.0) {
         RTWInfo("Timezone fallback returned no valid UTC offset.");
         return false;
     }
@@ -921,6 +924,7 @@ bool FetchWeatherCode(int& code) {
     if (requestMode == 1) {
         double offsetValue = 0.0;
         if (ReadJsonDouble(response, "utc_offset_seconds", offsetValue) &&
+            std::isfinite(offsetValue) &&
             offsetValue >= -43200.0 && offsetValue <= 50400.0) {
             SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue), requestGeneration, lat, lon);
         } else if (g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation()) {
