@@ -16,7 +16,7 @@
 #include <sys/stat.h>
 #include <thread>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.1, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.2, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -1362,8 +1362,18 @@ extern "C" void OnAllModsLoaded() {
         return;
     }
 
-    // Read this before initializing the file logger so LogEnabled=0 prevents
-    // creation and writing of the external diagnostic file from this startup.
+    // Resolve the game library before opening a new file-log session.
+    // AML may invoke OnAllModsLoaded while libGTASA.so is not yet available;
+    // retrying that callback must not append duplicate session headers.
+    g_game = aml->GetLib("libGTASA.so");
+    if (!g_game) {
+        g_allModsInitialized.store(false);
+        RTWError("libGTASA.so not found; initialization may be retried when AML invokes the callback again.");
+        return;
+    }
+
+    // Initialize file diagnostics only after the game library is present, so
+    // a deferred initialization does not create duplicate log sessions.
     const bool logEnabled = cfg ? cfg->GetBool("LogEnabled", true, kSettings) : true;
     InitFileLog(logEnabled);
 
@@ -1381,13 +1391,6 @@ extern "C" void OnAllModsLoaded() {
     } else {
         SaveConfigString("LogPath", "unavailable", kSettings);
         RTWError("File diagnostics could not find a writable log directory.");
-    }
-
-    g_game = aml->GetLib("libGTASA.so");
-    if (!g_game) {
-        g_allModsInitialized.store(false);
-        RTWError("libGTASA.so not found; initialization may be retried when AML invokes the callback again.");
-        return;
     }
 
     g_enabled = cfg ? cfg->GetBool("Enabled", true, kSettings) : true;
