@@ -20,7 +20,7 @@ MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.2, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
-    ADD_DEPENDENCY_VER(net.rusjj.aml, 1.2)
+    ADD_DEPENDENCY_VER(net.rusjj.aml, 1.2.3)
     ADD_DEPENDENCY_VER(net.rusjj.gtasa.utils, 1.5.1.0)
 END_DEPLIST()
 
