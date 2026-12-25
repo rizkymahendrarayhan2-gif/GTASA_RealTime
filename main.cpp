@@ -777,29 +777,55 @@ void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
     RTWMLSSetInt("rtw_current_metrics_timestamp", static_cast<int32_t>(now));
 
     int forecastCode = -1, precipitationChance = -1;
+    bool hasDailyData = false;
     if (ParseFirstArrayNumber(response, "weather_code", forecastCode) &&
-        ParseFirstArrayNumber(response, "precipitation_probability_max", precipitationChance) &&
-        precipitationChance >= 0 && precipitationChance <= 100) {
+        forecastCode >= 0 && forecastCode <= 99) {
         RTWMLSSetInt("rtw_forecast_weather_code", forecastCode);
+        hasDailyData = true;
+    }
+    if (ParseFirstArrayNumber(response, "precipitation_probability_max", precipitationChance) &&
+        precipitationChance >= 0 && precipitationChance <= 100) {
         RTWMLSSetInt("rtw_forecast_precip_probability", precipitationChance);
-        double dailyValue = 0.0;
-        if (ParseFirstArrayDouble(response, "temperature_2m_max", dailyValue))
-            RTWMLSSetInt("rtw_forecast_temp_max_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
-        if (ParseFirstArrayDouble(response, "temperature_2m_min", dailyValue))
-            RTWMLSSetInt("rtw_forecast_temp_min_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
-        if (ParseFirstArrayDouble(response, "uv_index_max", dailyValue))
-            RTWMLSSetInt("rtw_forecast_uv_max_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
-        char isoTime[48]{};
-        if (ParseFirstArrayString(response, "sunrise", isoTime, sizeof(isoTime))) {
-            const int localMinute = ParseIsoLocalMinute(isoTime);
-            if (localMinute >= 0) RTWMLSSetInt("rtw_sunrise_local_min", localMinute);
+        hasDailyData = true;
+    }
+    double dailyValue = 0.0;
+    if (ParseFirstArrayDouble(response, "temperature_2m_max", dailyValue)) {
+        RTWMLSSetInt("rtw_forecast_temp_max_tenths",
+            static_cast<int32_t>(std::lround(dailyValue * 10.0)));
+        hasDailyData = true;
+    }
+    if (ParseFirstArrayDouble(response, "temperature_2m_min", dailyValue)) {
+        RTWMLSSetInt("rtw_forecast_temp_min_tenths",
+            static_cast<int32_t>(std::lround(dailyValue * 10.0)));
+        hasDailyData = true;
+    }
+    if (ParseFirstArrayDouble(response, "uv_index_max", dailyValue)) {
+        RTWMLSSetInt("rtw_forecast_uv_max_tenths",
+            static_cast<int32_t>(std::lround(dailyValue * 10.0)));
+        hasDailyData = true;
+    }
+    char isoTime[48]{};
+    if (ParseFirstArrayString(response, "sunrise", isoTime, sizeof(isoTime))) {
+        const int localMinute = ParseIsoLocalMinute(isoTime);
+        if (localMinute >= 0) {
+            RTWMLSSetInt("rtw_sunrise_local_min", localMinute);
+            hasDailyData = true;
         }
-        if (ParseFirstArrayString(response, "sunset", isoTime, sizeof(isoTime))) {
-            const int localMinute = ParseIsoLocalMinute(isoTime);
-            if (localMinute >= 0) RTWMLSSetInt("rtw_sunset_local_min", localMinute);
+    }
+    if (ParseFirstArrayString(response, "sunset", isoTime, sizeof(isoTime))) {
+        const int localMinute = ParseIsoLocalMinute(isoTime);
+        if (localMinute >= 0) {
+            RTWMLSSetInt("rtw_sunset_local_min", localMinute);
+            hasDailyData = true;
         }
+    }
+    if (hasDailyData) {
         RTWMLSSetInt("rtw_forecast_timestamp", static_cast<int32_t>(now));
-        RTWInfo("Forecast cached: WMO %d, rain chance %d%%.", forecastCode, precipitationChance);
+        if (forecastCode >= 0 && precipitationChance >= 0)
+            RTWInfo("Forecast cached: WMO %d, rain chance %d%%.",
+                    forecastCode, precipitationChance);
+        else
+            RTWInfo("Partial daily forecast data cached from Open-Meteo.");
     }
     RTWMLSSaveFile();
 }
