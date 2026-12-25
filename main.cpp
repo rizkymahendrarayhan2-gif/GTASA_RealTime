@@ -221,18 +221,31 @@ bool ValidCoordinates(double lat, double lon) {
 }
 
 bool GetPresetCoordinates(int preset, double& lat, double& lon);
-void SavePresetWeatherCache(int p,int code,int precip,int cloud,int wind){
- if(!aml||p<1||p>10||code<0||code>99)return;char k[80];
+void SavePresetWeatherCache(int p,int code,int precip,int cloud,int wind,
+                            double latitude,double longitude){
+ if(!aml||p<1||p>10||code<0||code>99||!ValidCoordinates(latitude,longitude))return;
+ char k[80];
  std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);aml->MLSSetInt(k,code);
  std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);aml->MLSSetInt(k,precip);
  std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);aml->MLSSetInt(k,cloud);
  std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);aml->MLSSetInt(k,wind);
  std::snprintf(k,sizeof(k),"rtw_preset_weather_timestamp_%d",p);aml->MLSSetInt(k,static_cast<int32_t>(std::time(nullptr)));
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_lat_e5_%d",p);aml->MLSSetInt(k,static_cast<int32_t>(std::lround(latitude*100000.0)));
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_lon_e5_%d",p);aml->MLSSetInt(k,static_cast<int32_t>(std::lround(longitude*100000.0)));
  aml->MLSSaveFile();RTWInfo("Saved weather cache for preset %d (WMO %d).",p,code);
 }
-bool LoadPresetWeatherCache(int p,int& code,int& precip,int& cloud,int& wind,long long& age){
- if(!aml||p<1||p>10)return false;char k[80];int32_t v=0,ts=0;
- std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);if(!aml->MLSGetInt(k,&v)||v<0||v>99)return false;code=v;
+bool LoadPresetWeatherCache(int p,double latitude,double longitude,
+                            int& code,int& precip,int& cloud,int& wind,long long& age){
+ if(!aml||p<1||p>10||!ValidCoordinates(latitude,longitude))return false;
+ char k[80];int32_t v=0,ts=0,cachedLat=0,cachedLon=0;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_lat_e5_%d",p);
+ if(!aml->MLSGetInt(k,&cachedLat)||
+    cachedLat!=static_cast<int32_t>(std::lround(latitude*100000.0)))return false;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_lon_e5_%d",p);
+ if(!aml->MLSGetInt(k,&cachedLon)||
+    cachedLon!=static_cast<int32_t>(std::lround(longitude*100000.0)))return false;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);
+ if(!aml->MLSGetInt(k,&v)||v<0||v>99)return false;code=v;
  std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);precip=aml->MLSGetInt(k,&v)?std::max(0,std::min(10000,(int)v)):0;
  std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);cloud=aml->MLSGetInt(k,&v)?std::max(0,std::min(100,(int)v)):50;
  std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);wind=aml->MLSGetInt(k,&v)?std::max(0,std::min(1000,(int)v)):0;
@@ -894,7 +907,7 @@ bool FetchWeatherCode(int& code) {
                     g_weatherCloudCover.store(50);
                     g_weatherWindSpeed.store(0);
                     if (requestMode == 1)
-                        SavePresetWeatherCache(requestPreset, code, 0, 50, 0);
+                        SavePresetWeatherCache(requestPreset, code, 0, 50, 0, lat, lon);
                     return true;
                 }
             }
@@ -934,6 +947,12 @@ bool FetchWeatherCode(int& code) {
     if (code < 0) {
         RTWInfo("Open-Meteo response was downloaded but did not contain a valid weather_code; keeping the last cached weather.");
         return false;
+    }
+    if (requestMode == 1) {
+        SavePresetWeatherCache(requestPreset, code,
+            g_weatherPrecipitationTenths.load(),
+            g_weatherCloudCover.load(),
+            g_weatherWindSpeed.load(), lat, lon);
     }
     return true;
 #else
@@ -1212,9 +1231,10 @@ DECL_HOOKv(ClockUpdate) {
 void QueueCachedWeather(){
  if(!aml||!g_enabled||!g_syncWeather)return;int cached=-1;long long age=-1;
  if(g_syncMode.load()==1){
-  int precip=0,cloud=50,wind=0;
-  if(!LoadPresetWeatherCache(g_activePreset.load(),cached,precip,cloud,wind,age)){
-   RTWInfo("No weather cache for active preset %d.",g_activePreset.load());return;}
+  int precip=0,cloud=50,wind=0;double lat=0.0,lon=0.0;
+  if(!GetPresetCoordinates(g_activePreset.load(),lat,lon)||
+     !LoadPresetWeatherCache(g_activePreset.load(),lat,lon,cached,precip,cloud,wind,age)){
+   RTWInfo("No matching weather cache for active preset %d and its current coordinates.",g_activePreset.load());return;}
   g_weatherPrecipitationTenths.store(precip);g_weatherCloudCover.store(cloud);g_weatherWindSpeed.store(wind);
  }else{
   int32_t v=-1,ts=0;if(!aml->MLSGetInt("cached_weather_code",&v)||v<0||v>99){RTWInfo("No valid device weather cache.");return;}cached=v;
