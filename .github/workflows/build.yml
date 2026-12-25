@@ -54,8 +54,10 @@ jobs:
           set -euo pipefail
           LIB="libs/arm64-v8a/librealtimeworld64.so"
           test -s "$LIB"
-          READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -type f -name llvm-readelf -print -quit)"
-          test -n "$READELF"
+          NDK_BUILD="$(command -v ndk-build)"
+          NDK_ROOT="$(cd "$(dirname "$NDK_BUILD")" && pwd)"
+          READELF="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          test -x "$READELF"
           "$READELF" -h "$LIB" | tee /tmp/realtimeworld-elf-header.txt
           grep -q "AArch64" /tmp/realtimeworld-elf-header.txt
           "$READELF" -d "$LIB" | tee /tmp/realtimeworld-elf-dynamic.txt
