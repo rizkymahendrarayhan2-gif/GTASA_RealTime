@@ -159,6 +159,7 @@ std::atomic<int> g_weatherCloudCover{0};
 std::atomic<int> g_weatherWindSpeed{0};
 std::atomic<bool> g_weatherWorkerStarted{false};
 std::atomic<bool> g_clockHookInstalled{false};
+std::atomic<bool> g_allModsInitialized{false};
 std::atomic<bool> g_weatherFunctionReady{false};
 std::atomic<bool> g_weatherRefreshRequested{false};
 std::atomic<int> g_syncMode{0}; // 0=DEVICE, 1=LOCATION_PRESET
@@ -308,11 +309,18 @@ bool RestorePresetTimezone(int preset) {
     char offsetKey[64], timestampKey[64];
     std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
     std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
-    int32_t offset = 0, timestamp = 0;
-    if (!aml->MLSGetInt(offsetKey, &offset) ||
+    int32_t offset = 0, timestamp = 0, cachedLatE5 = 0, cachedLonE5 = 0;
+    double currentLat = 0.0, currentLon = 0.0;
+    if (!GetPresetCoordinates(preset, currentLat, currentLon) ||
+        !aml->MLSGetInt(offsetKey, &offset) ||
         !aml->MLSGetInt(timestampKey, &timestamp) ||
-        offset < -43200 || offset > 50400 || timestamp <= 0) {
+        !aml->MLSGetInt((std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_timezone_lat_e5_%d", preset), offsetKey), &cachedLatE5) ||
+        !aml->MLSGetInt((std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_lon_e5_%d", preset), timestampKey), &cachedLonE5) ||
+        offset < -43200 || offset > 50400 || timestamp <= 0 ||
+        cachedLatE5 != static_cast<int32_t>(std::lround(currentLat * 100000.0)) ||
+        cachedLonE5 != static_cast<int32_t>(std::lround(currentLon * 100000.0))) {
         g_presetTimezoneReady.store(false);
+        RTWInfo("Preset %d timezone cache does not match its current coordinates; online lookup is required.", preset);
         return false;
     }
     const std::time_t now = std::time(nullptr);
@@ -411,7 +419,8 @@ bool ReadJsonDoubleInObject(const char* json, const char* objectKey,
 }
 
 void SavePresetTimezoneOffset(int preset, int seconds,
-                              unsigned int requestGeneration) {
+                              unsigned int requestGeneration,
+                              double latitude, double longitude) {
     if (!aml || preset < 1 || preset > 10 ||
         seconds < -43200 || seconds > 50400) return;
 
@@ -420,8 +429,13 @@ void SavePresetTimezoneOffset(int preset, int seconds,
     char offsetKey[64], timestampKey[64];
     std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
     std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
+    char latitudeKey[64], longitudeKey[64];
+    std::snprintf(latitudeKey, sizeof(latitudeKey), "rtw_preset_timezone_lat_e5_%d", preset);
+    std::snprintf(longitudeKey, sizeof(longitudeKey), "rtw_preset_timezone_lon_e5_%d", preset);
     aml->MLSSetInt(offsetKey, seconds);
     aml->MLSSetInt(timestampKey, static_cast<int32_t>(std::time(nullptr)));
+    aml->MLSSetInt(latitudeKey, static_cast<int32_t>(std::lround(latitude * 100000.0)));
+    aml->MLSSetInt(longitudeKey, static_cast<int32_t>(std::lround(longitude * 100000.0)));
     aml->MLSSaveFile();
 
     const bool stillCurrent =
@@ -478,7 +492,7 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
         return false;
     }
     const int seconds = static_cast<int>(offsetValue);
-    SavePresetTimezoneOffset(preset, seconds, requestGeneration);
+    SavePresetTimezoneOffset(preset, seconds, requestGeneration, lat, lon);
     RTWInfo("Preset %d timezone obtained from TimeAPI.io (UTC offset %d seconds).",
             preset, seconds);
     return true;
@@ -779,7 +793,7 @@ bool FetchWeatherCode(int& code) {
     if (!g_syncWeather.load())
         return IsPresetTimezoneReadyForCurrentLocation();
 
-    char url[768], response[8192]{};
+    char url[768], response[16384]{};
     std::snprintf(url, sizeof(url),
         "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,uv_index,is_day&daily=weather_code,precipitation_probability_max,temperature_2m_max,temperature_2m_min,uv_index_max,sunrise,sunset&forecast_days=1&timezone=auto",
         lat, lon);
@@ -789,7 +803,7 @@ bool FetchWeatherCode(int& code) {
         RTWInfo("Open-Meteo download failed; trying wttr.in weather fallback.");
         // Independent no-key fallback provider. wttr.in returns a WMO-like
         // weatherCode; intensity fields remain conservative when unavailable.
-        char fallbackUrl[256], fallback[4096]{};
+        char fallbackUrl[256], fallback[16384]{};
         std::snprintf(fallbackUrl, sizeof(fallbackUrl),
                       "https://wttr.in/%.4f,%.4f?format=j1", lat, lon);
         if (aml->DownloadFileToData(fallbackUrl, fallback, sizeof(fallback))) {
@@ -868,7 +882,7 @@ bool FetchWeatherCode(int& code) {
         double offsetValue = 0.0;
         if (ReadJsonDouble(response, "utc_offset_seconds", offsetValue) &&
             offsetValue >= -43200.0 && offsetValue <= 50400.0) {
-            SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue), requestGeneration);
+            SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue), requestGeneration, lat, lon);
         } else if (g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation()) {
             FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
         }
@@ -899,8 +913,16 @@ void WeatherRefreshWorker() {
             bool fetchSucceeded = false;
             if (g_enabled.load() && (needWeather || needPresetTimezone)) {
                 attemptedFetch = true;
+                const unsigned int fetchGeneration = g_locationConfigGeneration.load();
                 int code = -1;
                 fetchSucceeded = FetchWeatherCode(code);
+                // A preset/mode change can happen after FetchWeatherCode's own
+                // response validation but before the worker queues an update.
+                // Never apply weather from an obsolete request generation.
+                if (fetchGeneration != g_locationConfigGeneration.load()) {
+                    RTWInfo("Discarding completed weather/timezone work for an outdated location generation.");
+                    fetchSucceeded = false;
+                }
                 if (fetchSucceeded && needWeather && g_syncWeather.load()) {
                     g_lastWeatherCode.store(code);
                     const short mappedWeather = ToGtaWeather(
@@ -1270,6 +1292,11 @@ ON_MOD_LOAD() {
 extern "C" void OnAllModsLoaded() {
     if (logger) logger->SetTag("RealTime World");
     if (!aml) { RTWError("AML interface unavailable."); return; }
+    bool expectedInitialization = false;
+    if (!g_allModsInitialized.compare_exchange_strong(expectedInitialization, true)) {
+        RTWInfo("Duplicate OnAllModsLoaded callback ignored.");
+        return;
+    }
 
     // Read this before initializing the file logger so LogEnabled=0 prevents
     // creation and writing of the external diagnostic file from this startup.
@@ -1381,11 +1408,15 @@ extern "C" void OnAllModsLoaded() {
         StartWeatherRefreshWorker();
 
     const uintptr_t gameLength = aml->GetLibLength("libGTASA.so");
-    const bool clockRvaInRange = gameLength == 0 ||
-        (kClockUpdateRva < gameLength && kClockUpdateRva + 16 <= gameLength &&
-         kSetGameClockRva < gameLength && kSetGameClockRva + 16 <= gameLength);
-    const bool weatherRvaInRange = gameLength == 0 ||
-        (kForceWeatherNowRva < gameLength && kForceWeatherNowRva + 16 <= gameLength);
+    // Fixed RVAs are only safe when AML can report the loaded library size.
+    // An unknown length is not proof that an address belongs to this build.
+    const bool clockRvaInRange = gameLength > 0 &&
+        kClockUpdateRva < gameLength && kClockUpdateRva + 16 <= gameLength &&
+        kSetGameClockRva < gameLength && kSetGameClockRva + 16 <= gameLength;
+    const bool weatherRvaInRange = gameLength > 0 &&
+        kForceWeatherNowRva < gameLength && kForceWeatherNowRva + 16 <= gameLength;
+    if (gameLength == 0)
+        RTWError("libGTASA.so length is unavailable; fixed-RVA hooks and weather calls are disabled for safety.");
     g_weatherFunctionReady.store(weatherRvaInRange);
     if (!weatherRvaInRange)
         RTWError("ForceWeatherNow RVA is outside libGTASA.so; weather application disabled for safety.");
