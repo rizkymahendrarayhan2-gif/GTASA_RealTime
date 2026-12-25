@@ -973,60 +973,6 @@ bool FetchWeatherCode(int& code) {
         return false;
     }
     if (requestGeneration != g_locationConfigGeneration.load()) {
-                RTWInfo("Discarding fallback weather response for an outdated location preset.");
-                return false;
-            }
-            const char* p = std::strstr(fallback, "\"weatherCode\"");
-            if (p && (p = std::strchr(p, ':'))) {
-                ++p;
-                while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
-                // wttr.in serializes weatherCode as a quoted numeric string.
-                if (*p == '"') ++p;
-                if (*p < '0' || *p > '9') {
-                    RTWInfo("Fallback provider returned an invalid weatherCode.");
-                    return false;
-                }
-                char* codeEnd = nullptr;
-                const long parsedCode = std::strtol(p, &codeEnd, 10);
-                if (codeEnd == p || parsedCode < 0 || parsedCode > 999) {
-                    RTWInfo("Fallback provider returned an out-of-range weatherCode.");
-                    return false;
-                }
-                const int wttrCode = static_cast<int>(parsedCode);
-                // Convert wttr.in condition codes to conservative WMO groups.
-                switch (wttrCode) {
-                    case 113: code = 0; break;
-                    case 116: code = 2; break;
-                    case 119: case 122: code = 3; break;
-                    case 143: case 248: case 260: code = 45; break;
-                    case 176: case 263: case 266: code = 61; break;
-                    case 293: case 296: case 353: case 356: code = 61; break;
-                    case 299: case 302: case 305: case 308: case 311:
-                    case 314: case 317: case 350: case 362: case 365:
-                    case 374: case 377: code = 65; break;
-                    case 179: case 182: case 185: case 227: case 230:
-                    case 323: case 326: case 329: case 332: case 335:
-                    case 338: case 368: case 371: code = 71; break;
-                    case 200: code = 95; break;
-                    default: code = -1; break;
-                }
-                if (code >= 0 && code <= 99) {
-                    RTWInfo("Weather provider fallback: wttr.in.");
-                    g_weatherPrecipitationTenths.store(0);
-                    g_weatherCloudCover.store(50);
-                    g_weatherWindSpeed.store(0);
-                    if (requestMode == 1)
-                        SavePresetWeatherCache(requestPreset, code, 0, 50, 0, lat, lon);
-                    return true;
-                }
-            }
-        } else {
-            RTWInfo("wttr.in download failed; no live weather provider returned data.");
-        }
-        RTWInfo("All weather providers failed; keeping cached weather.");
-        return false;
-    }
-    if (requestGeneration != g_locationConfigGeneration.load()) {
         RTWInfo("Discarding weather response for an outdated location or sync mode.");
         return false;
     }
