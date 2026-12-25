@@ -659,45 +659,63 @@ double CalculateMoonIllumination(std::time_t now){
     return (1.0-std::cos(6.283185307179586*CalculateMoonAgeDays(now)/29.530588853))*50.0;
 }
 
-bool ParseFirstArrayNumber(const char* json, const char* key, int& value) {
-    if (!json || !key) return false;
+const char* FindDailyArray(const char* json, const char* key,
+                           const char*& endObject) {
+    endObject = nullptr;
+    if (!json || !key) return nullptr;
+    const char* object = std::strstr(json, "\"daily\"");
+    if (!object) return nullptr;
+    const char* begin = std::strchr(object, '{');
+    if (!begin) return nullptr;
+    endObject = std::strchr(begin, '}');
+    if (!endObject) return nullptr;
+
     char token[80];
     std::snprintf(token, sizeof(token), "\"%s\"", key);
-    const char* p = std::strstr(json, token);
-    if (!p || !(p = std::strchr(p, '['))) return false;
+    const char* p = std::strstr(begin, token);
+    if (!p || p >= endObject || !(p = std::strchr(p, ':')) || p >= endObject)
+        return nullptr;
     ++p;
-    while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
-    if (*p < '0' || *p > '9') return false;
-    value = std::atoi(p);
+    while (p < endObject && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    if (p >= endObject || *p != '[') return nullptr;
+    return p + 1;
+}
+
+bool ParseFirstArrayNumber(const char* json, const char* key, int& value) {
+    const char* endObject = nullptr;
+    const char* p = FindDailyArray(json, key, endObject);
+    if (!p || p >= endObject || (*p != '-' && (*p < '0' || *p > '9'))) return false;
+    char* end = nullptr;
+    const long parsed = std::strtol(p, &end, 10);
+    if (end == p || end > endObject || parsed < -2147483647L - 1L ||
+        parsed > 2147483647L) return false;
+    if (end < endObject && *end != ',' && *end != ']' &&
+        *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') return false;
+    value = static_cast<int>(parsed);
     return true;
 }
 
 bool ParseFirstArrayDouble(const char* json, const char* key, double& value) {
-    if (!json || !key) return false;
-    char token[80];
-    std::snprintf(token, sizeof(token), "\"%s\"", key);
-    const char* p = std::strstr(json, token);
-    if (!p || !(p = std::strchr(p, '['))) return false;
-    ++p;
-    while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
-    if (*p == 'n' || *p == 'N') return false;
+    const char* endObject = nullptr;
+    const char* p = FindDailyArray(json, key, endObject);
+    if (!p || p >= endObject || *p == 'n' || *p == 'N') return false;
     char* end = nullptr;
-    value = std::strtod(p, &end);
-    return end != p && std::isfinite(value);
+    const double parsed = std::strtod(p, &end);
+    if (end == p || end > endObject || !std::isfinite(parsed)) return false;
+    if (end < endObject && *end != ',' && *end != ']' &&
+        *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') return false;
+    value = parsed;
+    return true;
 }
 
 bool ParseFirstArrayString(const char* json, const char* key, char* out, size_t outSize) {
-    if (!json || !key || !out || outSize < 2) return false;
-    char token[80];
-    std::snprintf(token, sizeof(token), "\"%s\"", key);
-    const char* p = std::strstr(json, token);
-    if (!p || !(p = std::strchr(p, '['))) return false;
-    ++p;
-    while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
-    if (*p != '"') return false;
+    if (!out || outSize < 2) return false;
+    const char* endObject = nullptr;
+    const char* p = FindDailyArray(json, key, endObject);
+    if (!p || p >= endObject || *p != '"') return false;
     ++p;
     const char* end = std::strchr(p, '"');
-    if (!end) return false;
+    if (!end || end >= endObject) return false;
     const size_t length = static_cast<size_t>(end - p);
     const size_t copyLength = length < outSize - 1 ? length : outSize - 1;
     std::memcpy(out, p, copyLength);
