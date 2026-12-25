@@ -410,7 +410,7 @@ bool ReadJsonDouble(const char* json, const char* key, double& value) {
     while (*p == ' ' || *p == '\t') ++p;
     char* end = nullptr;
     value = std::strtod(p, &end);
-    return end != p;
+    return end != p && std::isfinite(value);
 }
 
 bool ReadJsonDoubleInObject(const char* json, const char* objectKey,
@@ -432,7 +432,7 @@ bool ReadJsonDoubleInObject(const char* json, const char* objectKey,
     while (p < endObject && (*p == ' ' || *p == '\t')) ++p;
     char* end = nullptr;
     value = std::strtod(p, &end);
-    return end != p && end <= endObject;
+    return end != p && end <= endObject && std::isfinite(value);
 }
 
 void SavePresetTimezoneOffset(int preset, int seconds,
@@ -526,8 +526,9 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
         const bool hasHours = ReadJsonDoubleInObject(response, "currentUtcOffset", "hours", hours);
         const bool hasMinutes = ReadJsonDoubleInObject(response, "currentUtcOffset", "minutes", minutes);
         const bool hasSeconds = ReadJsonDoubleInObject(response, "currentUtcOffset", "seconds", remainder);
-        if (hasHours && (hasMinutes || hasSeconds)) {
-            const double signSource = hours != 0.0 ? hours : (minutes != 0.0 ? minutes : remainder);
+        if (hasHours || hasMinutes || hasSeconds) {
+            const double signSource = hours != 0.0 ? hours :
+                                      (minutes != 0.0 ? minutes : remainder);
             const double sign = signSource < 0.0 ? -1.0 : 1.0;
             offsetValue = sign * (std::fabs(hours) * 3600.0 +
                                   std::fabs(minutes) * 60.0 +
@@ -638,7 +639,7 @@ bool ParseFirstArrayDouble(const char* json, const char* key, double& value) {
     if (*p == 'n' || *p == 'N') return false;
     char* end = nullptr;
     value = std::strtod(p, &end);
-    return end != p;
+    return end != p && std::isfinite(value);
 }
 
 bool ParseFirstArrayString(const char* json, const char* key, char* out, size_t outSize) {
@@ -927,13 +928,14 @@ bool FetchWeatherCode(int& code) {
     ReadJsonDouble(response, "precipitation", precipitation);
     ReadJsonDouble(response, "cloud_cover", cloudCover);
     ReadJsonDouble(response, "wind_speed_10m", windSpeed);
-    if (precipitation < 0.0) precipitation = 0.0;
-    if (cloudCover < 0.0) cloudCover = 0.0;
-    if (cloudCover > 100.0) cloudCover = 100.0;
-    if (windSpeed < 0.0) windSpeed = 0.0;
-    g_weatherPrecipitationTenths.store(static_cast<int>(precipitation * 10.0));
-    g_weatherCloudCover.store(static_cast<int>(cloudCover));
-    g_weatherWindSpeed.store(static_cast<int>(windSpeed));
+    // Bound provider values before converting to integers. This also keeps
+    // malformed/extreme JSON from overflowing the game's weather telemetry.
+    precipitation = std::max(0.0, std::min(1000.0, precipitation));
+    cloudCover = std::max(0.0, std::min(100.0, cloudCover));
+    windSpeed = std::max(0.0, std::min(1000.0, windSpeed));
+    g_weatherPrecipitationTenths.store(static_cast<int>(std::lround(precipitation * 10.0)));
+    g_weatherCloudCover.store(static_cast<int>(std::lround(cloudCover)));
+    g_weatherWindSpeed.store(static_cast<int>(std::lround(windSpeed)));
     if (requestMode == 1) {
         double offsetValue = 0.0;
         if (ReadJsonDouble(response, "utc_offset_seconds", offsetValue) &&
