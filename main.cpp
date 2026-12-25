@@ -456,6 +456,37 @@ void SavePresetTimezoneOffset(int preset, int seconds,
     RTWInfo("Active preset %d timezone offset activated (%d seconds).", preset, seconds);
 }
 
+bool FetchOpenMeteoTimezoneOnly(int preset, double lat, double lon,
+                                  unsigned int requestGeneration) {
+    if (!aml || preset < 1 || preset > 10 || !ValidCoordinates(lat, lon))
+        return false;
+    char url[320], response[4096]{};
+    std::snprintf(url, sizeof(url),
+        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=temperature_2m&timezone=auto",
+        lat, lon);
+    if (!aml->DownloadFileToData(url, response, sizeof(response))) {
+        RTWInfo("Open-Meteo timezone-only request failed for preset %d.", preset);
+        return false;
+    }
+    if (requestGeneration != g_locationConfigGeneration.load() ||
+        g_syncMode.load() != 1 || g_activePreset.load() != preset) {
+        RTWInfo("Discarding timezone-only response for an outdated preset.");
+        return false;
+    }
+    double offsetValue = 0.0;
+    if (!ReadJsonDouble(response, "utc_offset_seconds", offsetValue) ||
+        !std::isfinite(offsetValue) || offsetValue < -43200.0 ||
+        offsetValue > 50400.0) {
+        RTWInfo("Open-Meteo timezone-only response has no valid UTC offset.");
+        return false;
+    }
+    SavePresetTimezoneOffset(preset, static_cast<int>(offsetValue),
+                             requestGeneration, lat, lon);
+    RTWInfo("Preset %d timezone obtained from Open-Meteo timezone-only fallback (UTC offset %d seconds).",
+            preset, static_cast<int>(offsetValue));
+    return IsPresetTimezoneReadyForCurrentLocation();
+}
+
 bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
                                   unsigned int requestGeneration) {
     if (!aml || preset < 1 || preset > 10 ||
@@ -783,8 +814,15 @@ bool FetchWeatherCode(int& code) {
     // waiting forever even when the timezone service itself was reachable.
     if (requestMode == 1 && g_syncClock.load() &&
         !IsPresetTimezoneReadyForCurrentLocation()) {
-        if (!FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration))
-            RTWInfo("Independent timezone lookup failed; Open-Meteo response may still provide the UTC offset.");
+        if (!FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration)) {
+            // When weather synchronization is disabled there will be no full
+            // weather response to supply Open-Meteo's utc_offset_seconds.
+            // Request a minimal timezone-bearing response instead.
+            if (!g_syncWeather.load())
+                FetchOpenMeteoTimezoneOnly(requestPreset, lat, lon, requestGeneration);
+            else
+                RTWInfo("Independent timezone lookup failed; the full Open-Meteo weather response may still provide the UTC offset.");
+        }
     }
     if (requestGeneration != g_locationConfigGeneration.load()) {
         RTWInfo("Discarding location request because the active preset changed before weather lookup.");
