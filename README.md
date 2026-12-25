@@ -49,6 +49,7 @@ Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset1
 ## Compatibility and limitations
 - ARM64 only (`arm64-v8a`), targeting the GTA:SA Android 2.10 ARM64 build used to define the RVAs.
 - Compatibility is not guaranteed for other game revisions, modified `libGTASA.so` binaries, or arbitrary combinations of AML plugins. The fixed game-function RVAs are build-specific; runtime testing on the exact installed APK is required.
+- Requires AML 1.2.3 or newer (the plugin uses `GetInternalPath`, introduced in AML 1.2.3).
 - Requires SA Utils 1.5.1.0 or newer for the in-game settings tab.
 - Game function RVAs are specific to that exact `libGTASA.so`; other game builds may not be compatible.
 - Weather is checked online at startup and at the selected 5/15/30/60-minute interval while enabled. Failed requests use bounded retry delays (1, 2, 4, 8, then 15 minutes) before returning to the selected refresh interval. If the reported weather changes, it is queued and applied on the game thread. The last successful values are cached and used offline; offline mode cannot detect new real-world changes.
