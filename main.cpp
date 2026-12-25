@@ -141,6 +141,22 @@ void RTWWriteLog(const char* level,const char* fmt,va_list args){
 }
 void RTWInfo(const char* fmt,...){va_list a;va_start(a,fmt);RTWWriteLog("INFO",fmt,a);va_end(a);}
 void RTWError(const char* fmt,...){va_list a;va_start(a,fmt);RTWWriteLog("ERROR",fmt,a);va_end(a);}
+
+ // AML's MLS store is shared by the plugin's worker, game hook and settings
+ // callbacks. Serialize this plugin's own accesses to avoid self-races.
+std::mutex g_mlsMutex;
+bool RTWMLSGetInt(const char* key, int32_t* value) {
+    std::lock_guard<std::mutex> lock(g_mlsMutex);
+    return aml && aml->MLSGetInt(key, value);
+}
+void RTWMLSSetInt(const char* key, int32_t value) {
+    std::lock_guard<std::mutex> lock(g_mlsMutex);
+    if (aml) aml->MLSSetInt(key, value);
+}
+void RTWMLSSaveFile() {
+    std::lock_guard<std::mutex> lock(g_mlsMutex);
+    if (aml) aml->MLSSaveFile();
+}
 constexpr const char* kSettings = "Settings";
 uintptr_t g_game = 0;
 std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
@@ -225,32 +241,32 @@ void SavePresetWeatherCache(int p,int code,int precip,int cloud,int wind,
                             double latitude,double longitude){
  if(!aml||p<1||p>10||code<0||code>99||!ValidCoordinates(latitude,longitude))return;
  char k[80];
- std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);aml->MLSSetInt(k,code);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);aml->MLSSetInt(k,precip);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);aml->MLSSetInt(k,cloud);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);aml->MLSSetInt(k,wind);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_timestamp_%d",p);aml->MLSSetInt(k,static_cast<int32_t>(std::time(nullptr)));
- std::snprintf(k,sizeof(k),"rtw_preset_weather_lat_e5_%d",p);aml->MLSSetInt(k,static_cast<int32_t>(std::lround(latitude*100000.0)));
- std::snprintf(k,sizeof(k),"rtw_preset_weather_lon_e5_%d",p);aml->MLSSetInt(k,static_cast<int32_t>(std::lround(longitude*100000.0)));
- aml->MLSSaveFile();RTWInfo("Saved weather cache for preset %d (WMO %d).",p,code);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);RTWMLSSetInt(k,code);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);RTWMLSSetInt(k,precip);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);RTWMLSSetInt(k,cloud);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);RTWMLSSetInt(k,wind);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_timestamp_%d",p);RTWMLSSetInt(k,static_cast<int32_t>(std::time(nullptr)));
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_lat_e5_%d",p);RTWMLSSetInt(k,static_cast<int32_t>(std::lround(latitude*100000.0)));
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_lon_e5_%d",p);RTWMLSSetInt(k,static_cast<int32_t>(std::lround(longitude*100000.0)));
+ RTWMLSSaveFile();RTWInfo("Saved weather cache for preset %d (WMO %d).",p,code);
 }
 bool LoadPresetWeatherCache(int p,double latitude,double longitude,
                             int& code,int& precip,int& cloud,int& wind,long long& age){
  if(!aml||p<1||p>10||!ValidCoordinates(latitude,longitude))return false;
  char k[80];int32_t v=0,ts=0,cachedLat=0,cachedLon=0;
  std::snprintf(k,sizeof(k),"rtw_preset_weather_lat_e5_%d",p);
- if(!aml->MLSGetInt(k,&cachedLat)||
+ if(!RTWMLSGetInt(k,&cachedLat)||
     cachedLat!=static_cast<int32_t>(std::lround(latitude*100000.0)))return false;
  std::snprintf(k,sizeof(k),"rtw_preset_weather_lon_e5_%d",p);
- if(!aml->MLSGetInt(k,&cachedLon)||
+ if(!RTWMLSGetInt(k,&cachedLon)||
     cachedLon!=static_cast<int32_t>(std::lround(longitude*100000.0)))return false;
  std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);
- if(!aml->MLSGetInt(k,&v)||v<0||v>99)return false;code=v;
- std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);precip=aml->MLSGetInt(k,&v)?std::max(0,std::min(10000,(int)v)):0;
- std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);cloud=aml->MLSGetInt(k,&v)?std::max(0,std::min(100,(int)v)):50;
- std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);wind=aml->MLSGetInt(k,&v)?std::max(0,std::min(1000,(int)v)):0;
+ if(!RTWMLSGetInt(k,&v)||v<0||v>99)return false;code=v;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);precip=RTWMLSGetInt(k,&v)?std::max(0,std::min(10000,(int)v)):0;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);cloud=RTWMLSGetInt(k,&v)?std::max(0,std::min(100,(int)v)):50;
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);wind=RTWMLSGetInt(k,&v)?std::max(0,std::min(1000,(int)v)):0;
  std::snprintf(k,sizeof(k),"rtw_preset_weather_timestamp_%d",p);
- const bool has=aml->MLSGetInt(k,&ts)&&ts>0;const std::time_t now=std::time(nullptr);
+ const bool has=RTWMLSGetInt(k,&ts)&&ts>0;const std::time_t now=std::time(nullptr);
  age=has&&now>=ts?(long long)now-ts:-1;return true;
 }
 
@@ -329,10 +345,10 @@ bool RestorePresetTimezone(int preset) {
     int32_t offset = 0, timestamp = 0, cachedLatE5 = 0, cachedLonE5 = 0;
     double currentLat = 0.0, currentLon = 0.0;
     if (!GetPresetCoordinates(preset, currentLat, currentLon) ||
-        !aml->MLSGetInt(offsetKey, &offset) ||
-        !aml->MLSGetInt(timestampKey, &timestamp) ||
-        !aml->MLSGetInt(latitudeKey, &cachedLatE5) ||
-        !aml->MLSGetInt(longitudeKey, &cachedLonE5) ||
+        !RTWMLSGetInt(offsetKey, &offset) ||
+        !RTWMLSGetInt(timestampKey, &timestamp) ||
+        !RTWMLSGetInt(latitudeKey, &cachedLatE5) ||
+        !RTWMLSGetInt(longitudeKey, &cachedLonE5) ||
         offset < -43200 || offset > 50400 || timestamp <= 0 ||
         cachedLatE5 != static_cast<int32_t>(std::lround(currentLat * 100000.0)) ||
         cachedLonE5 != static_cast<int32_t>(std::lround(currentLon * 100000.0))) {
@@ -449,11 +465,11 @@ void SavePresetTimezoneOffset(int preset, int seconds,
     char latitudeKey[64], longitudeKey[64];
     std::snprintf(latitudeKey, sizeof(latitudeKey), "rtw_preset_timezone_lat_e5_%d", preset);
     std::snprintf(longitudeKey, sizeof(longitudeKey), "rtw_preset_timezone_lon_e5_%d", preset);
-    aml->MLSSetInt(offsetKey, seconds);
-    aml->MLSSetInt(timestampKey, static_cast<int32_t>(std::time(nullptr)));
-    aml->MLSSetInt(latitudeKey, static_cast<int32_t>(std::lround(latitude * 100000.0)));
-    aml->MLSSetInt(longitudeKey, static_cast<int32_t>(std::lround(longitude * 100000.0)));
-    aml->MLSSaveFile();
+    RTWMLSSetInt(offsetKey, seconds);
+    RTWMLSSetInt(timestampKey, static_cast<int32_t>(std::time(nullptr)));
+    RTWMLSSetInt(latitudeKey, static_cast<int32_t>(std::lround(latitude * 100000.0)));
+    RTWMLSSetInt(longitudeKey, static_cast<int32_t>(std::lround(longitude * 100000.0)));
+    RTWMLSSaveFile();
 
     const bool stillCurrent =
         requestGeneration == g_locationConfigGeneration.load() &&
@@ -682,8 +698,8 @@ void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
                              lat, lon, true, sunrise) &&
         CalculateSunEventUtc(utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
                              lat, lon, false, sunset)) {
-        aml->MLSSetInt("rtw_sunrise_utc_min", sunrise);
-        aml->MLSSetInt("rtw_sunset_utc_min", sunset);
+        RTWMLSSetInt("rtw_sunrise_utc_min", sunrise);
+        RTWMLSSetInt("rtw_sunset_utc_min", sunset);
         RTWInfo("Astronomy: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
                      sunrise / 60, sunrise % 60, sunset / 60, sunset % 60);
     } else {
@@ -691,55 +707,55 @@ void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
     }
     const int moon = CalculateMoonPhaseIndex(now);
     const double moonAge = CalculateMoonAgeDays(now), moonLight = CalculateMoonIllumination(now);
-    aml->MLSSetInt("rtw_moon_phase", moon);
-    aml->MLSSetInt("rtw_moon_age_tenths", static_cast<int32_t>(std::lround(moonAge*10.0)));
-    aml->MLSSetInt("rtw_moon_illumination", static_cast<int32_t>(std::lround(moonLight)));
-    aml->MLSSetInt("rtw_moon_timestamp", static_cast<int32_t>(now));
+    RTWMLSSetInt("rtw_moon_phase", moon);
+    RTWMLSSetInt("rtw_moon_age_tenths", static_cast<int32_t>(std::lround(moonAge*10.0)));
+    RTWMLSSetInt("rtw_moon_illumination", static_cast<int32_t>(std::lround(moonLight)));
+    RTWMLSSetInt("rtw_moon_timestamp", static_cast<int32_t>(now));
     RTWInfo("Moon data: phase=%d/8, age=%.1f days, illumination=%.0f%% (approximate).",moon,moonAge,moonLight);
     // Current-condition telemetry is stored as scaled integers to keep MLS portable.
     double currentValue = 0.0;
     if (ReadJsonDouble(response, "temperature_2m", currentValue))
-        aml->MLSSetInt("rtw_current_temp_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
+        RTWMLSSetInt("rtw_current_temp_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
     if (ReadJsonDouble(response, "apparent_temperature", currentValue))
-        aml->MLSSetInt("rtw_current_apparent_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
+        RTWMLSSetInt("rtw_current_apparent_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
     if (ReadJsonDouble(response, "relative_humidity_2m", currentValue))
-        aml->MLSSetInt("rtw_current_humidity", static_cast<int32_t>(std::lround(currentValue)));
+        RTWMLSSetInt("rtw_current_humidity", static_cast<int32_t>(std::lround(currentValue)));
     if (ReadJsonDouble(response, "pressure_msl", currentValue))
-        aml->MLSSetInt("rtw_current_pressure_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
+        RTWMLSSetInt("rtw_current_pressure_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
     if (ReadJsonDouble(response, "wind_direction_10m", currentValue))
-        aml->MLSSetInt("rtw_current_wind_direction", static_cast<int32_t>(std::lround(currentValue)));
+        RTWMLSSetInt("rtw_current_wind_direction", static_cast<int32_t>(std::lround(currentValue)));
     if (ReadJsonDouble(response, "uv_index", currentValue))
-        aml->MLSSetInt("rtw_current_uv_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
+        RTWMLSSetInt("rtw_current_uv_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
     if (ReadJsonDouble(response, "is_day", currentValue))
-        aml->MLSSetInt("rtw_current_is_day", currentValue >= 0.5 ? 1 : 0);
-    aml->MLSSetInt("rtw_current_metrics_timestamp", static_cast<int32_t>(now));
+        RTWMLSSetInt("rtw_current_is_day", currentValue >= 0.5 ? 1 : 0);
+    RTWMLSSetInt("rtw_current_metrics_timestamp", static_cast<int32_t>(now));
 
     int forecastCode = -1, precipitationChance = -1;
     if (ParseFirstArrayNumber(response, "weather_code", forecastCode) &&
         ParseFirstArrayNumber(response, "precipitation_probability_max", precipitationChance) &&
         precipitationChance >= 0 && precipitationChance <= 100) {
-        aml->MLSSetInt("rtw_forecast_weather_code", forecastCode);
-        aml->MLSSetInt("rtw_forecast_precip_probability", precipitationChance);
+        RTWMLSSetInt("rtw_forecast_weather_code", forecastCode);
+        RTWMLSSetInt("rtw_forecast_precip_probability", precipitationChance);
         double dailyValue = 0.0;
         if (ParseFirstArrayDouble(response, "temperature_2m_max", dailyValue))
-            aml->MLSSetInt("rtw_forecast_temp_max_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
+            RTWMLSSetInt("rtw_forecast_temp_max_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
         if (ParseFirstArrayDouble(response, "temperature_2m_min", dailyValue))
-            aml->MLSSetInt("rtw_forecast_temp_min_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
+            RTWMLSSetInt("rtw_forecast_temp_min_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
         if (ParseFirstArrayDouble(response, "uv_index_max", dailyValue))
-            aml->MLSSetInt("rtw_forecast_uv_max_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
+            RTWMLSSetInt("rtw_forecast_uv_max_tenths", static_cast<int32_t>(std::lround(dailyValue * 10.0)));
         char isoTime[48]{};
         if (ParseFirstArrayString(response, "sunrise", isoTime, sizeof(isoTime))) {
             const int localMinute = ParseIsoLocalMinute(isoTime);
-            if (localMinute >= 0) aml->MLSSetInt("rtw_sunrise_local_min", localMinute);
+            if (localMinute >= 0) RTWMLSSetInt("rtw_sunrise_local_min", localMinute);
         }
         if (ParseFirstArrayString(response, "sunset", isoTime, sizeof(isoTime))) {
             const int localMinute = ParseIsoLocalMinute(isoTime);
-            if (localMinute >= 0) aml->MLSSetInt("rtw_sunset_local_min", localMinute);
+            if (localMinute >= 0) RTWMLSSetInt("rtw_sunset_local_min", localMinute);
         }
-        aml->MLSSetInt("rtw_forecast_timestamp", static_cast<int32_t>(now));
+        RTWMLSSetInt("rtw_forecast_timestamp", static_cast<int32_t>(now));
         RTWInfo("Forecast cached: WMO %d, rain chance %d%%.", forecastCode, precipitationChance);
     }
-    aml->MLSSaveFile();
+    RTWMLSSaveFile();
 }
 
 bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
@@ -1108,10 +1124,10 @@ void UpdateWeatherTransition() {
         const int wmoCode = g_weatherTransitionWmoCode.exchange(-1);
         if (wmoCode >= 0 && wmoCode <= 99) {
             if (g_syncMode.load() == 0) {
-                aml->MLSSetInt("cached_weather_code", wmoCode);
-                aml->MLSSetInt("cached_weather_timestamp",
+                RTWMLSSetInt("cached_weather_code", wmoCode);
+                RTWMLSSetInt("cached_weather_timestamp",
                     static_cast<int32_t>(std::time(nullptr)));
-                aml->MLSSaveFile();
+                RTWMLSSaveFile();
             }
         }
         g_weatherTransitionTarget.store(-1);
@@ -1125,10 +1141,10 @@ void UpdateWeatherTransition() {
 void RestoreOfflineForecastAndAstronomy() {
     if (!aml) return;
     int32_t code = -1, chance = -1, timestamp = 0;
-    if (aml->MLSGetInt("rtw_forecast_weather_code", &code) &&
-        aml->MLSGetInt("rtw_forecast_precip_probability", &chance) &&
+    if (RTWMLSGetInt("rtw_forecast_weather_code", &code) &&
+        RTWMLSGetInt("rtw_forecast_precip_probability", &chance) &&
         code >= 0 && code <= 99 && chance >= 0 && chance <= 100) {
-        aml->MLSGetInt("rtw_forecast_timestamp", &timestamp);
+        RTWMLSGetInt("rtw_forecast_timestamp", &timestamp);
         const std::time_t now = std::time(nullptr);
         const long long age = timestamp > 0 && now >= timestamp
             ? static_cast<long long>(now) - timestamp : -1;
@@ -1138,9 +1154,9 @@ void RestoreOfflineForecastAndAstronomy() {
         RTWInfo("No valid offline forecast cache is available yet.");
     }
     int32_t sunrise = -1, sunset = -1, moon = -1;
-    const bool hasSunrise = aml->MLSGetInt("rtw_sunrise_utc_min", &sunrise);
-    const bool hasSunset = aml->MLSGetInt("rtw_sunset_utc_min", &sunset);
-    const bool hasMoon = aml->MLSGetInt("rtw_moon_phase", &moon);
+    const bool hasSunrise = RTWMLSGetInt("rtw_sunrise_utc_min", &sunrise);
+    const bool hasSunset = RTWMLSGetInt("rtw_sunset_utc_min", &sunset);
+    const bool hasMoon = RTWMLSGetInt("rtw_moon_phase", &moon);
     if (hasSunrise && hasSunset && sunrise >= 0 && sunrise < 1440 &&
         sunset >= 0 && sunset < 1440)
         RTWInfo("Offline solar data restored: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
@@ -1149,10 +1165,10 @@ void RestoreOfflineForecastAndAstronomy() {
         RTWInfo("Offline moon phase restored (index %d of 8).", moon);
 
     int32_t tempMax = 0, tempMin = 0, rainChance = -1, uvMax = -1;
-    const bool hasMax = aml->MLSGetInt("rtw_forecast_temp_max_tenths", &tempMax);
-    const bool hasMin = aml->MLSGetInt("rtw_forecast_temp_min_tenths", &tempMin);
-    aml->MLSGetInt("rtw_forecast_precip_probability", &rainChance);
-    aml->MLSGetInt("rtw_forecast_uv_max_tenths", &uvMax);
+    const bool hasMax = RTWMLSGetInt("rtw_forecast_temp_max_tenths", &tempMax);
+    const bool hasMin = RTWMLSGetInt("rtw_forecast_temp_min_tenths", &tempMin);
+    RTWMLSGetInt("rtw_forecast_precip_probability", &rainChance);
+    RTWMLSGetInt("rtw_forecast_uv_max_tenths", &uvMax);
     if (hasMax && hasMin && tempMax >= -1000 && tempMax <= 700 &&
         tempMin >= -1000 && tempMin <= 700)
         RTWInfo("Offline forecast temperatures restored: max %.1f C, min %.1f C.",
@@ -1163,8 +1179,8 @@ void RestoreOfflineForecastAndAstronomy() {
         RTWInfo("Offline daily maximum UV index restored: %.1f.", uvMax / 10.0);
 
     int32_t localSunrise = -1, localSunset = -1;
-    if (aml->MLSGetInt("rtw_sunrise_local_min", &localSunrise) &&
-        aml->MLSGetInt("rtw_sunset_local_min", &localSunset) &&
+    if (RTWMLSGetInt("rtw_sunrise_local_min", &localSunrise) &&
+        RTWMLSGetInt("rtw_sunset_local_min", &localSunset) &&
         localSunrise >= 0 && localSunrise < 1440 &&
         localSunset >= 0 && localSunset < 1440)
         RTWInfo("Offline local solar times restored: sunrise %02d:%02d, sunset %02d:%02d.",
@@ -1172,13 +1188,13 @@ void RestoreOfflineForecastAndAstronomy() {
                      localSunset / 60, localSunset % 60);
 
     int32_t currentTemp = 0, feelsLike = 0, humidity = -1, pressure = 0;
-    if (aml->MLSGetInt("rtw_current_temp_tenths", &currentTemp))
+    if (RTWMLSGetInt("rtw_current_temp_tenths", &currentTemp))
         RTWInfo("Offline current temperature restored: %.1f C.", currentTemp / 10.0);
-    if (aml->MLSGetInt("rtw_current_apparent_tenths", &feelsLike))
+    if (RTWMLSGetInt("rtw_current_apparent_tenths", &feelsLike))
         RTWInfo("Offline apparent temperature restored: %.1f C.", feelsLike / 10.0);
-    if (aml->MLSGetInt("rtw_current_humidity", &humidity) && humidity >= 0 && humidity <= 100)
+    if (RTWMLSGetInt("rtw_current_humidity", &humidity) && humidity >= 0 && humidity <= 100)
         RTWInfo("Offline relative humidity restored: %d%%.", humidity);
-    if (aml->MLSGetInt("rtw_current_pressure_tenths", &pressure) && pressure > 0)
+    if (RTWMLSGetInt("rtw_current_pressure_tenths", &pressure) && pressure > 0)
         RTWInfo("Offline sea-level pressure restored: %.1f hPa.", pressure / 10.0);
 }
 
@@ -1215,10 +1231,10 @@ DECL_HOOKv(ClockUpdate) {
                 g_weatherTransitionTarget.store(-1);
                 g_weatherTransitionNext.store(-1);
                 if (g_syncMode.load() == 0) {
-                    aml->MLSSetInt("cached_weather_code", code);
-                    aml->MLSSetInt("cached_weather_timestamp",
+                    RTWMLSSetInt("cached_weather_code", code);
+                    RTWMLSSetInt("cached_weather_timestamp",
                         static_cast<int32_t>(std::time(nullptr)));
-                    aml->MLSSaveFile();
+                    RTWMLSSaveFile();
                 }
                 RTWInfo("Weather applied immediately from initial/offline cache (WMO %d).", code);
             } else {
@@ -1239,8 +1255,8 @@ void QueueCachedWeather(){
    RTWInfo("No matching weather cache for active preset %d and its current coordinates.",g_activePreset.load());return;}
   g_weatherPrecipitationTenths.store(precip);g_weatherCloudCover.store(cloud);g_weatherWindSpeed.store(wind);
  }else{
-  int32_t v=-1,ts=0;if(!aml->MLSGetInt("cached_weather_code",&v)||v<0||v>99){RTWInfo("No valid device weather cache.");return;}cached=v;
-  bool has=aml->MLSGetInt("cached_weather_timestamp",&ts);std::time_t now=std::time(nullptr);
+  int32_t v=-1,ts=0;if(!RTWMLSGetInt("cached_weather_code",&v)||v<0||v>99){RTWInfo("No valid device weather cache.");return;}cached=v;
+  bool has=RTWMLSGetInt("cached_weather_timestamp",&ts);std::time_t now=std::time(nullptr);
   age=has&&ts>0&&now>=ts?(long long)now-ts:-1;
  }
  g_lastWeatherCode.store(cached);g_pendingWeather.store(cached);
@@ -1254,7 +1270,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
     switch (setting) {
         case ToggleSetting::Enable:
             g_enabled = enabled;
-            aml->MLSSetInt("RTWEnabled", g_enabled ? 1 : 0);
+            RTWMLSSetInt("RTWEnabled", g_enabled ? 1 : 0);
             if (enabled) {
                 // The worker may already be alive but sleeping until its next
                 // scheduled refresh. Re-enabling must wake it immediately.
@@ -1269,7 +1285,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             break;
         case ToggleSetting::SyncClock:
             g_syncClock = enabled;
-            aml->MLSSetInt("RTWSyncClock", g_syncClock ? 1 : 0);
+            RTWMLSSetInt("RTWSyncClock", g_syncClock ? 1 : 0);
             if (enabled && g_syncMode.load() == 1) {
                 // Restore the selected preset's valid cached offset first,
                 // then request an immediate online refresh if it is stale/missing.
@@ -1280,7 +1296,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             break;
         case ToggleSetting::SyncWeather:
             g_syncWeather = enabled;
-            aml->MLSSetInt("RTWSyncWeather", g_syncWeather ? 1 : 0);
+            RTWMLSSetInt("RTWSyncWeather", g_syncWeather ? 1 : 0);
             if (enabled) {
                 // Do not wait for the previous refresh interval after enabling.
                 g_weatherRefreshRequested.store(true);
@@ -1346,7 +1362,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         }
     }
 
-    aml->MLSSaveFile();
+    RTWMLSSaveFile();
 
     if (!g_enabled || !g_syncWeather) {
         g_pendingWeather.store(-1);
@@ -1416,9 +1432,9 @@ extern "C" void OnAllModsLoaded() {
     g_syncWeather = cfg ? cfg->GetBool("SyncWeather", true, kSettings) : true;
 
     int32_t stored = 0;
-    if (aml->MLSGetInt("RTWEnabled", &stored)) g_enabled = (stored != 0);
-    if (aml->MLSGetInt("RTWSyncClock", &stored)) g_syncClock = (stored != 0);
-    if (aml->MLSGetInt("RTWSyncWeather", &stored)) g_syncWeather = (stored != 0);
+    if (RTWMLSGetInt("RTWEnabled", &stored)) g_enabled = (stored != 0);
+    if (RTWMLSGetInt("RTWSyncClock", &stored)) g_syncClock = (stored != 0);
+    if (RTWMLSGetInt("RTWSyncWeather", &stored)) g_syncWeather = (stored != 0);
     if (cfg) {
         ValidateAndRecoverConfig();
         const char* mode = cfg->GetString("SyncMode", "DEVICE", kSettings);
