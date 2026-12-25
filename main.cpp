@@ -1446,6 +1446,13 @@ extern "C" void OnAllModsLoaded() {
         RTWError("SA Utils interface unavailable; in-game toggles were not registered.");
     }
 
+    const bool targetGameVerified = sautils &&
+        sautils->GetLoadedGame() == GTASA_2_10 &&
+        sautils->GetLoadedGameLibAddress() == g_game;
+    if (!targetGameVerified) {
+        RTWError("Target verification failed: SA Utils must identify this exact libGTASA.so as GTA SA 2.10. Fixed-RVA clock/weather functions are disabled.");
+    }
+
     RestoreOfflineForecastAndAstronomy();
     if (g_syncWeather && g_enabled) {
         // Apply cached current weather immediately as fallback while the worker fetches online data.
@@ -1458,10 +1465,10 @@ extern "C" void OnAllModsLoaded() {
     const uintptr_t gameLength = aml->GetLibLength("libGTASA.so");
     // Fixed RVAs are only safe when AML can report the loaded library size.
     // An unknown length is not proof that an address belongs to this build.
-    const bool clockRvaInRange = gameLength > 0 &&
+    const bool clockRvaInRange = targetGameVerified && gameLength > 0 &&
         kClockUpdateRva < gameLength && kClockUpdateRva + 16 <= gameLength &&
         kSetGameClockRva < gameLength && kSetGameClockRva + 16 <= gameLength;
-    const bool weatherRvaInRange = gameLength > 0 &&
+    const bool weatherRvaInRange = targetGameVerified && gameLength > 0 &&
         kForceWeatherNowRva < gameLength && kForceWeatherNowRva + 16 <= gameLength;
     if (gameLength == 0)
         RTWError("libGTASA.so length is unavailable; fixed-RVA hooks and weather calls are disabled for safety.");
