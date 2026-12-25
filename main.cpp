@@ -1387,7 +1387,7 @@ ON_MOD_LOAD() {
     if (!aml) RTWError("AML interface unavailable.");
 }
 
-extern "C" void OnAllModsLoaded() {
+ON_ALL_MODS_LOAD() {
     if (logger) logger->SetTag("RealTime World");
     if (!aml) { RTWError("AML interface unavailable."); return; }
     bool expectedInitialization = false;
