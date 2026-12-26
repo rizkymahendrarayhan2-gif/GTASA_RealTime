@@ -1375,9 +1375,6 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             }
             if (!g_syncWeather) {
                 g_pendingWeather.store(-1);
-                g_weatherTransitionTarget.store(-1);
-                g_weatherTransitionNext.store(-1);
-                g_weatherTransitionWmoCode.store(-1);
             }
             break;
         case ToggleSetting::SyncMode: {
@@ -1400,9 +1397,6 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         }
         case ToggleSetting::ActivePreset: {
             g_pendingWeather.store(-1);
-            g_weatherTransitionTarget.store(-1);
-            g_weatherTransitionNext.store(-1);
-            g_weatherTransitionWmoCode.store(-1);
             const int preset = newValue + 1;
             g_activePreset.store(preset);
             g_locationConfigGeneration.fetch_add(1);
