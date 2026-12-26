@@ -1663,9 +1663,8 @@ ON_ALL_MODS_LOAD() {
         kSetGameClockRva < gameLength && kSetGameClockRva + 16 <= gameLength;
     if (gameLength == 0)
         RTWError("libGTASA.so length is unavailable; fixed-RVA clock hook is disabled for safety.");
-    const bool weatherCommandReady = targetGameVerified && sautils != nullptr;
-    g_weatherCommandReady.store(weatherCommandReady);
-    if (!weatherCommandReady)
+    const bool weatherInterfaceReady = targetGameVerified && sautils != nullptr;
+    if (!weatherInterfaceReady)
         RTWError("Native weather transition is disabled because the verified SA Utils command interface is unavailable.");
     if (clockRvaInRange) {
         const bool hooked = HOOK(ClockUpdate, g_game + kClockUpdateRva);
@@ -1676,8 +1675,15 @@ ON_ALL_MODS_LOAD() {
             RTWInfo("ClockUpdate hook installed.");
     } else {
         g_clockHookInstalled.store(false);
-        RTWError("ClockUpdate RVA is outside libGTASA.so; clock sync disabled for safety.");
+        RTWError("ClockUpdate RVA is outside libGTASA.so; clock sync and game-thread weather application are disabled for safety.");
     }
+    // Weather commands are dispatched only from the ClockUpdate game-thread
+    // hook. Do not report the weather adapter ready if that hook failed.
+    const bool weatherCommandReady = weatherInterfaceReady &&
+        g_clockHookInstalled.load();
+    g_weatherCommandReady.store(weatherCommandReady);
+    if (weatherInterfaceReady && !weatherCommandReady)
+        RTWError("Native weather transition is disabled because ClockUpdate hook installation failed.");
     if (g_enabled && g_syncClock && g_clockHookInstalled.load()) SyncClock();
     RTWInfo("Diagnostics: mode=%s, active preset=%d, enabled=%d, sync-time=%d, sync-weather=%d.",
         g_syncMode.load() == 1 ? "LOCATION_PRESET" : "DEVICE",
