@@ -18,7 +18,7 @@
 #include <sys/stat.h>
 #include <thread>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.4, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.5, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -186,6 +186,8 @@ std::atomic<int> g_syncMode{0}; // 0=DEVICE, 1=LOCATION_PRESET
 std::atomic<int> g_activePreset{1};
 std::atomic<int> g_weatherRefreshIntervalMinutes{15};
 std::atomic<unsigned int> g_locationConfigGeneration{0};
+// Invalidates in-flight sync work when the user changes sync enablement.
+std::atomic<unsigned int> g_syncControlGeneration{0};
 std::atomic<int> g_presetUtcOffset{0};
 std::atomic<bool> g_presetTimezoneReady{false};
 std::atomic<unsigned int> g_presetTimezoneGeneration{0};
@@ -258,7 +260,7 @@ void SavePresetWeatherCache(int p,int code,int precip,int cloud,int wind,
  std::snprintf(k,sizeof(k),"rtw_preset_weather_timestamp_%d",p);RTWMLSSetInt(k,static_cast<int32_t>(std::time(nullptr)));
  std::snprintf(k,sizeof(k),"rtw_preset_weather_lat_e5_%d",p);RTWMLSSetInt(k,static_cast<int32_t>(std::lround(latitude*100000.0)));
  std::snprintf(k,sizeof(k),"rtw_preset_weather_lon_e5_%d",p);RTWMLSSetInt(k,static_cast<int32_t>(std::lround(longitude*100000.0)));
- RTWMLSSaveFile();RTWInfo("Saved weather cache for preset %d (WMO %d).",p,code);
+ RTWMLSSaveFile();RTWInfo("Saved current-condition cache for preset %d (current WMO %d).",p,code);
 }
 bool LoadPresetWeatherCache(int p,double latitude,double longitude,
                             int& code,int& precip,int& cloud,int& wind,long long& age){
@@ -1113,7 +1115,17 @@ void WeatherRefreshWorker() {
             attemptedFetch = true;
             const unsigned int fetchGeneration = g_locationConfigGeneration.load();
             int code = -1;
+            const unsigned int controlGeneration = g_syncControlGeneration.load();
             fetchSucceeded = FetchWeatherCode(code);
+
+            // Settings can change while a provider request is blocked. Discard
+            // its result even if the user toggled sync off and back on before
+            // the request returned; otherwise stale work can be queued again.
+            if (controlGeneration != g_syncControlGeneration.load() ||
+                !g_enabled.load() || (needWeather && !g_syncWeather.load())) {
+                RTWInfo("Discarding sync result because synchronization settings changed during the request.");
+                fetchSucceeded = false;
+            }
 
             // A preset/mode change can happen after response validation but before
             // queueing. Never apply results from an obsolete generation.
@@ -1397,6 +1409,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
 
     switch (setting) {
         case ToggleSetting::Enable:
+            g_syncControlGeneration.fetch_add(1);
             g_enabled = enabled;
             RTWMLSSetInt("RTWEnabled", g_enabled ? 1 : 0);
             if (enabled) {
@@ -1412,6 +1425,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             }
             break;
         case ToggleSetting::SyncClock:
+            g_syncControlGeneration.fetch_add(1);
             g_syncClock = enabled;
             RTWMLSSetInt("RTWSyncClock", g_syncClock ? 1 : 0);
             if (enabled && g_syncMode.load() == 1) {
@@ -1423,6 +1437,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             }
             break;
         case ToggleSetting::SyncWeather:
+            g_syncControlGeneration.fetch_add(1);
             g_syncWeather = enabled;
             RTWMLSSetInt("RTWSyncWeather", g_syncWeather ? 1 : 0);
             if (enabled) {
