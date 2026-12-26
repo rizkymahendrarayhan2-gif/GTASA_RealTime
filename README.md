@@ -145,6 +145,7 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Renames the internal weather readiness state to reflect that the plugin uses the verified SA Utils script-command interface, not a direct ForceWeatherNow function.
 - Rejects malformed JSON whitespace consistently in the scoped current-object numeric reader.
 - Guards worker-thread creation failures so resource exhaustion is logged and does not leave the worker marked as started.
+- Persists device-mode precipitation, cloud-cover, and wind telemetry with the cached WMO code so offline startup uses the same weather refinement inputs as the last successful online fetch; older cache entries fall back to conservative defaults.
 - Keeps the rendering boundary unchanged: no SkyGfx hooks, shader writes, timecycle-file edits, or post-processing modifications are introduced. The same native weather command path is used whether SkyGfx is present or absent.
 - The worker remains process-lifetime/detached because the current AML integration does not provide a verified safe unload lifecycle in this source. Runtime unload is not supported or claimed.
 - Hook coexistence with arbitrary plugins cannot be guaranteed: another plugin may hook ClockUpdate, change the game clock, or issue competing weather commands. This release avoids adding more game/rendering hooks but does not claim universal conflict prevention.
