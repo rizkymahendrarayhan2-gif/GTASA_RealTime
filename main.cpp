@@ -18,7 +18,7 @@
 #include <sys/stat.h>
 #include <thread>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.8, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.9, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -232,7 +232,8 @@ const char* g_presetNames[10] = {};
 // RVAs found in the supplied arm64 libGTASA.so symbol table.
 // They are only valid for that exact game binary.
 constexpr uintptr_t kSetGameClockRva = 0x04c1da0;
-constexpr uintptr_t kForceWeatherNowRva = 0x06f24e8;
+// GTA opcode 01B5 (FORCE_WEATHER): ask the game to transition naturally.
+const SCRIPT_COMMAND g_forceWeatherCommand = {0x01B5, "i"};
 constexpr uintptr_t kClockUpdateRva = 0x04c20a4;
 #endif
 }
@@ -619,17 +620,20 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
 // Intensity refinement uses only the weather IDs already verified in this mod.
 short ToGtaWeather(int code,double precipitation,double cloudCover,double windSpeed){
     (void)windSpeed;
-    if(code==45||code==48)return 19;
-    if(code==95||code==96||code==99)return 18;
-    if(code==51||code==53)return precipitation>=0.5?13:8;
-    if(code==55||code==56||code==57||(code>=61&&code<=67)||(code>=80&&code<=82))return 13;
-    if(code==0)return (cloudCover>=75.0||precipitation>=0.1)?8:5;
-    // Preserve the distinction between mainly-clear, partly-cloudy and
-    // overcast reports instead of collapsing all three into GTA cloudy.
-    if(code==1)return cloudCover>=60.0?8:5;
-    if(code==2)return cloudCover>=45.0?8:5;
-    if(code==3)return 8;
-    if(code==71||code==73||code==75||code==77||code==85||code==86)return 8;
+
+    // GTA SA weather IDs are regional timecycle presets, not generic states.
+    // Use actual semantic IDs: 1=Sunny LA, 4=Cloudy LA, 8=Rainy SF,
+    // 9=Foggy SF. ID 16 is rainy countryside; ID 19 is desert sandstorm.
+    // GTA has no native snow preset, so snow is represented by cloudy.
+    if(code==45||code==48)return 9;
+    if(code==95||code==96||code==99)return 8;
+    if(code==51||code==53||code==55||code==56||code==57||
+       (code>=61&&code<=67)||(code>=80&&code<=82))return 8;
+    if(code==0)return (cloudCover>=75.0||precipitation>=0.1)?4:1;
+    if(code==1)return cloudCover>=60.0?4:1;
+    if(code==2)return cloudCover>=45.0?4:1;
+    if(code==3)return 4;
+    if(code==71||code==73||code==75||code==77||code==85||code==86)return 4;
     return -1;
 }
 
@@ -1306,12 +1310,18 @@ DECL_HOOKv(ClockUpdate) {
             } else {
                 const int previous = g_lastGtaWeather.load();
                 if (previous != mappedWeather) {
-                    using Fn = void (*)(short);
-                    reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(
-                        mappedWeather);
-                    g_lastGtaWeather.store(mappedWeather);
-                    RTWInfo("Weather applied directly: GTA %d (previous plugin state %d, WMO %d).",
-                            mappedWeather, previous, code);
+                    if (!sautils || !g_weatherFunctionReady.load()) {
+                        RTWError("Native weather transition skipped: SA Utils command interface is unavailable.");
+                    } else {
+                        // 01B5 is GTA's FORCE_WEATHER opcode. Unlike 01B6
+                        // (FORCE_WEATHER_NOW), it leaves interpolation to
+                        // CWeather::Update and does not jump Old/New weather.
+                        sautils->ScriptCommand(&g_forceWeatherCommand,
+                                               static_cast<int>(mappedWeather));
+                        g_lastGtaWeather.store(mappedWeather);
+                        RTWInfo("Native gradual weather target set: GTA %d (previous plugin target %d, WMO %d).",
+                                mappedWeather, previous, code);
+                    }
                 } else {
                     RTWInfo("Weather unchanged at GTA state %d; duplicate native update skipped.",
                             mappedWeather);
@@ -1614,13 +1624,12 @@ ON_ALL_MODS_LOAD() {
     const bool clockRvaInRange = targetGameVerified && gameLength > 0 &&
         kClockUpdateRva < gameLength && kClockUpdateRva + 16 <= gameLength &&
         kSetGameClockRva < gameLength && kSetGameClockRva + 16 <= gameLength;
-    const bool weatherRvaInRange = targetGameVerified && gameLength > 0 &&
-        kForceWeatherNowRva < gameLength && kForceWeatherNowRva + 16 <= gameLength;
     if (gameLength == 0)
-        RTWError("libGTASA.so length is unavailable; fixed-RVA hooks and weather calls are disabled for safety.");
-    g_weatherFunctionReady.store(weatherRvaInRange);
-    if (!weatherRvaInRange)
-        RTWError("ForceWeatherNow RVA is outside libGTASA.so; weather application disabled for safety.");
+        RTWError("libGTASA.so length is unavailable; fixed-RVA clock hook is disabled for safety.");
+    const bool weatherCommandReady = targetGameVerified && sautils != nullptr;
+    g_weatherFunctionReady.store(weatherCommandReady);
+    if (!weatherCommandReady)
+        RTWError("Native weather transition is disabled because the verified SA Utils command interface is unavailable.");
     if (clockRvaInRange) {
         const bool hooked = HOOK(ClockUpdate, g_game + kClockUpdateRva);
         g_clockHookInstalled.store(hooked && ClockUpdate != nullptr);
