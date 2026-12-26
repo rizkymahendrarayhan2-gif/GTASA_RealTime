@@ -344,7 +344,7 @@ bool GetPresetCoordinates(int preset, double& lat, double& lon) {
 bool IsJsonNumberTerminator(const char* end) {
     if (!end) return false;
     while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
-    return *end == '\0' || *end == ',' || *end == '}' || *end == ']';
+    return *end == ',' || *end == '}' || *end == ']';
 }
 
 // Device mode uses public-IP geolocation as a permission-free fallback.
