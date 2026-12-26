@@ -112,3 +112,14 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - In-flight synchronization results are discarded if Enable, Sync Time, or Sync Weather settings change while a provider request is running. This prevents an older request from re-queuing weather after synchronization was disabled and re-enabled.
 - Log wording distinguishes the current-condition weather cache from the separate daily forecast weather code; these WMO values can legitimately differ because they describe different time ranges.
 - Build success verifies the ARM64 binary and AML exports only. Runtime stability, game-function RVA behavior, and interactions with other mods still require testing on the exact GTA:SA 2.10 ARM64 installation.
+
+
+
+## Version 0.6 visual mapping and network compatibility audit
+- Weather mapping distinguishes WMO 1 (mainly clear), WMO 2 (partly cloudy), and WMO 3 (overcast) using current cloud-cover telemetry instead of mapping all three to GTA cloudy.
+- Missing cloud-cover telemetry uses a conservative neutral default so an absent field is not silently interpreted as zero cloud.
+- JSON numeric readers now reject malformed numeric prefixes and non-finite values instead of accepting partial values from invalid provider payloads.
+- The plugin checks AML's file-download setting before starting a network sync and logs the effective AML download timeout. The timeout is supplied by ModLoaderCore.ini and applies to AML DownloadFileToData requests; the plugin does not override it.
+- This update continues to use only the existing verified GTA weather IDs (clear 5, cloudy 8, rain 13, thunderstorm 18, fog 19). It does not add shader hooks, custom rendering, or new game-function RVAs.
+- The scheduler still starts from OnAllModsLoaded; the source does not claim a guaranteed exact main-menu callback. The worker remains detached because AML's unload callback is documented as not guaranteed; safe runtime unload and arbitrary third-party hook coexistence cannot be guaranteed.
+- Build and ELF checks do not replace on-device testing on the exact GTA:SA Android 2.10 ARM64 APK.
