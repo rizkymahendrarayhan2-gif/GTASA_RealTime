@@ -53,7 +53,7 @@ Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset1
 - Requires SA Utils 1.5.1.0 or newer for the in-game settings tab.
 - Game function RVAs are specific to that exact `libGTASA.so`; other game builds may not be compatible.
 - Weather is checked online at startup and at the selected 5/15/30/60-minute interval while enabled. Failed requests use bounded retry delays (1, 2, 4, 8, then 15 minutes) before returning to the selected refresh interval. If the reported weather changes, it is queued and applied on the game thread. The last successful values are cached and used offline; offline mode cannot detect new real-world changes.
-- Weather target changes use GTA's own weather interpolation. The timing and visual result remain controlled by the game's weather clock and timecycle; this is not a promise of instantaneous blending. The plugin does not alter SkyGfx shaders, post-processing, fog rendering, bloom, or other graphics pipelines.
+- Weather target changes use GTA's own weather interpolation. The timing and visual result remain controlled by the game's weather clock and timecycle; weather application is disabled if the required ClockUpdate hook could not be installed. The plugin does not alter SkyGfx shaders, post-processing, fog rendering, bloom, or other graphics pipelines.
 - Cached forecast and astronomy values are logged/restored for offline diagnostics; this build does not add an in-game forecast display or change GTA's moon/solar lighting visuals.
 - Weather code mapping to GTA:SA weather IDs is approximate.
 - The clock correction change compiles for ARM64 but still requires on-device testing of Wanted/Busted respawns. No claim of runtime verification is made.
@@ -73,7 +73,7 @@ Build revision: adds Device (public-IP approximate geolocation) and Location Pre
 ## Additional reliability features
 - INI validation repairs an unknown SyncMode to DEVICE and an invalid ActivePreset to slot 1. Empty or invalid preset coordinates are reported in the AML log and are not used for location-based synchronization.
 - Startup diagnostics report the active mode, preset, enabled synchronization systems, and active preset coordinate validity.
-- Weather cache entries now include the last successful application timestamp. Cache loading validates the weather-code range and reports cache age; entries older than seven days remain fallback-only and are clearly reported in logs.
+- Weather cache loading validates the weather-code range and reports cache age. Current-weather cache is accepted for startup fallback only when no older than 24 hours; preset timezone-offset cache has a separate maximum age of seven days.
 
 
 ## Weather intensity mapping
