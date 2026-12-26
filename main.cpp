@@ -18,7 +18,7 @@
 #include <sys/stat.h>
 #include <thread>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.7, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.8, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -167,12 +167,6 @@ std::atomic<int> g_lastClockLogStamp{-1};
 std::atomic<int64_t> g_lastClockErrorLogMs{0};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<int> g_lastGtaWeather{-1};
-// One native-state transition advanced only from the existing game-thread hook.
-// This is temporal staging, not shader blending or continuous weather simulation.
-std::atomic<int> g_weatherTransitionTarget{-1};
-std::atomic<int> g_weatherTransitionNext{-1};
-std::atomic<int> g_weatherTransitionWmoCode{-1};
-std::atomic<int64_t> g_weatherTransitionLastMs{0};
 
 std::atomic<int> g_weatherPrecipitationTenths{0};
 std::atomic<int> g_weatherCloudCover{0};
@@ -1271,38 +1265,6 @@ void RestoreOfflineForecastAndAstronomy() {
         RTWInfo("Offline sea-level pressure restored: %.1f hPa.", pressure / 10.0);
 }
 
-// Move through verified native GTA weather states only. Unknown initial game
-// weather is applied directly once; later changes are staged from our last
-// applied state. Each intermediate state remains a discrete native state.
-int NextWeatherTransitionStep(int current, int target) {
-    if (current == target) return target;
-    if (target == 18) {
-        if (current == 5 || current == 19) return 8;
-        if (current == 8) return 13;
-        if (current == 13) return 18;
-    }
-    if (target == 19) {
-        if (current != 8) return 8;
-        return 19;
-    }
-    if (target == 13) {
-        if (current == 5 || current == 19) return 8;
-        if (current == 8 || current == 18) return 13;
-    }
-    if (target == 5) {
-        if (current == 18 || current == 13 || current == 19) return 8;
-        if (current == 8) return 5;
-    }
-    return target;
-}
-
-void ClearWeatherTransition() {
-    g_weatherTransitionTarget.store(-1);
-    g_weatherTransitionNext.store(-1);
-    g_weatherTransitionWmoCode.store(-1);
-    g_weatherTransitionLastMs.store(0);
-}
-
 void StartWeatherRefreshWorker() {
     bool expected = false;
     if (!g_weatherWorkerStarted.compare_exchange_strong(expected, true)) return;
@@ -1310,78 +1272,55 @@ void StartWeatherRefreshWorker() {
 }
 DECL_HOOKv(ClockUpdate) {
 #if defined(AML64)
-    // Do not run the game's accelerated clock update while real-time sync is
-    // active. The original update lets GTA advance independently and causes
-    // the visible real-time/game-time minute flicker.
-    // Preserve GTA's normal clock progression while a preset timezone is
-    // unavailable. Only suppress the original update after a real-time value
-    // was successfully applied on this invocation.
+    // Keep the original clock progression whenever real-time correction is
+    // unavailable. A successful SyncClock call suppresses the game's
+    // accelerated clock update for this invocation.
     if (!g_enabled || !g_syncClock || !g_game || !SyncClock())
         ClockUpdate();
 
+    // Apply one validated native weather state directly. No intermediate
+    // weather IDs, rendering hooks, shader changes, or repeated frame updates.
+    // This keeps this plugin out of graphics pipelines and reduces visible
+    // weather flicker when used alongside visual mods.
     if (g_enabled && g_syncWeather) {
         const int code = g_pendingWeather.exchange(-1);
         if (code >= 0) {
             const short mappedWeather = ToGtaWeather(
                 code, g_weatherPrecipitationTenths.load() / 10.0,
                 g_weatherCloudCover.load(), g_weatherWindSpeed.load());
-            if (mappedWeather >= 0) {
-                if (!g_weatherFunctionReady.load()) {
-                    RTWError("Weather apply skipped: ForceWeatherNow RVA is unavailable for this game library.");
-                    ClearWeatherTransition();
-                    return;
-                }
-                const int current = g_lastGtaWeather.load();
-                g_weatherTransitionWmoCode.store(code);
-                g_weatherTransitionTarget.store(mappedWeather);
-                g_weatherTransitionNext.store(
-                    current < 0 || current == mappedWeather
-                        ? mappedWeather
-                        : NextWeatherTransitionStep(current, mappedWeather));
-                g_weatherTransitionLastMs.store(0);
-                RTWInfo("Natural weather transition queued: GTA %d -> %d (WMO %d).",
-                        current, mappedWeather, code);
+            if (mappedWeather < 0) {
+                RTWError("Weather update skipped: WMO code %d has no verified GTA mapping.", code);
+            } else if (!g_weatherFunctionReady.load()) {
+                RTWError("Weather update skipped: ForceWeatherNow is unavailable for this game library.");
             } else {
-                RTWError("Cached WMO code %d has no verified GTA weather mapping; skipped.", code);
+                const int previous = g_lastGtaWeather.load();
+                if (previous != mappedWeather) {
+                    using Fn = void (*)(short);
+                    reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(
+                        mappedWeather);
+                    g_lastGtaWeather.store(mappedWeather);
+                    RTWInfo("Weather applied directly: GTA %d (previous plugin state %d, WMO %d).",
+                            mappedWeather, previous, code);
+                } else {
+                    RTWInfo("Weather unchanged at GTA state %d; duplicate native update skipped.",
+                            mappedWeather);
+                }
+
+                // Persist only validated data after it has reached the
+                // game-thread application path. Device cache is shared; preset
+                // cache was already saved with its own coordinates by worker.
+                if (g_syncMode.load() == 0) {
+                    RTWMLSSetInt("cached_weather_code", code);
+                    RTWMLSSetInt("cached_weather_timestamp",
+                        static_cast<int32_t>(std::time(nullptr)));
+                    RTWMLSSaveFile();
+                }
             }
         }
     } else {
-        ClearWeatherTransition();
-    }
-
-    // Advance at most one native weather state every 25 seconds. Only the
-    // existing game-thread hook calls GTA; the worker never touches game state.
-    const int target = g_weatherTransitionTarget.load();
-    if (target >= 0 && g_enabled && g_syncWeather) {
-        const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        const int64_t lastMs = g_weatherTransitionLastMs.load();
-        if (lastMs == 0 || nowMs - lastMs >= 25000) {
-            const int next = g_weatherTransitionNext.load();
-            if (next >= 0 && g_weatherFunctionReady.load()) {
-                using Fn = void (*)(short);
-                reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(
-                    static_cast<short>(next));
-                g_lastGtaWeather.store(next);
-                g_weatherTransitionLastMs.store(nowMs);
-                if (next == target) {
-                    const int finalWmo = g_weatherTransitionWmoCode.exchange(-1);
-                    if (finalWmo >= 0 && g_syncMode.load() == 0) {
-                        RTWMLSSetInt("cached_weather_code", finalWmo);
-                        RTWMLSSetInt("cached_weather_timestamp",
-                            static_cast<int32_t>(std::time(nullptr)));
-                        RTWMLSSaveFile();
-                    }
-                    ClearWeatherTransition();
-                    RTWInfo("Natural weather transition completed at GTA weather %d.", target);
-                } else {
-                    g_weatherTransitionNext.store(
-                        NextWeatherTransitionStep(next, target));
-                    RTWInfo("Natural weather transition advanced to native GTA weather %d; target %d.",
-                            next, target);
-                }
-            }
-        }
+        // A later re-enable must not assume the old weather is still active;
+        // another mod or the game may have changed it while sync was disabled.
+        g_lastGtaWeather.store(-1);
     }
 #endif
 }
@@ -1427,7 +1366,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             }
             if (!enabled) {
                 g_pendingWeather.store(-1);
-                ClearWeatherTransition();
+                g_lastGtaWeather.store(-1);
             }
             break;
         case ToggleSetting::SyncClock:
@@ -1452,12 +1391,12 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             }
             if (!g_syncWeather) {
                 g_pendingWeather.store(-1);
-                ClearWeatherTransition();
+                g_lastGtaWeather.store(-1);
             }
             break;
         case ToggleSetting::SyncMode: {
             g_pendingWeather.store(-1);
-            ClearWeatherTransition();
+            g_lastGtaWeather.store(-1);
             g_syncMode.store(newValue);
             g_locationConfigGeneration.fetch_add(1);
             if (cfg) {
@@ -1476,7 +1415,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
         }
         case ToggleSetting::ActivePreset: {
             g_pendingWeather.store(-1);
-            ClearWeatherTransition();
+            g_lastGtaWeather.store(-1);
             const int preset = newValue + 1;
             g_activePreset.store(preset);
             g_locationConfigGeneration.fetch_add(1);
@@ -1509,7 +1448,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
 
     if (!g_enabled || !g_syncWeather) {
         g_pendingWeather.store(-1);
-        ClearWeatherTransition();
+        g_lastGtaWeather.store(-1);
     } else if (setting == ToggleSetting::Enable ||
                setting == ToggleSetting::SyncWeather ||
                setting == ToggleSetting::SyncMode ||
