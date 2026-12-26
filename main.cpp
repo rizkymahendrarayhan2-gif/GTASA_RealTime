@@ -17,6 +17,7 @@
 #include <random>
 #include <sys/stat.h>
 #include <thread>
+#include <system_error>
 
 MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.9, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
@@ -174,7 +175,7 @@ std::atomic<int> g_weatherWindSpeed{0};
 std::atomic<bool> g_weatherWorkerStarted{false};
 std::atomic<bool> g_clockHookInstalled{false};
 std::atomic<bool> g_allModsInitialized{false};
-std::atomic<bool> g_weatherFunctionReady{false};
+std::atomic<bool> g_weatherCommandReady{false};
 std::atomic<bool> g_weatherRefreshRequested{false};
 std::mutex g_refreshWaitMutex;
 std::condition_variable g_refreshWaitCv;
@@ -495,7 +496,8 @@ bool ReadJsonDoubleInObject(const char* json, const char* objectKey,
     if (!p || p >= endObject || !(p = std::strchr(p, ':')) || p >= endObject)
         return false;
     ++p;
-    while (p < endObject && (*p == ' ' || *p == '\t')) ++p;
+    while (p < endObject && (*p == ' ' || *p == '\t' ||
+           *p == '\r' || *p == '\n')) ++p;
     char* end = nullptr;
     const double parsed = std::strtod(p, &end);
     if (end == p || end > endObject || !std::isfinite(parsed) ||
@@ -617,23 +619,48 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
     return true;
 }
 
-// Intensity refinement uses only the weather IDs already verified in this mod.
-short ToGtaWeather(int code,double precipitation,double cloudCover,double windSpeed){
+// Map weather data to verified native GTA states. Cloud thresholds use
+// hysteresis against the plugin's previous target to avoid clear/cloudy
+// oscillation when provider telemetry fluctuates around a boundary.
+short ToGtaWeather(int code, double precipitation, double cloudCover,
+                   double windSpeed, int previousTarget) {
     (void)windSpeed;
 
-    // GTA SA weather IDs are regional timecycle presets, not generic states.
-    // Use actual semantic IDs: 1=Sunny LA, 4=Cloudy LA, 8=Rainy SF,
-    // 9=Foggy SF. ID 16 is rainy countryside; ID 19 is desert sandstorm.
-    // GTA has no native snow preset, so snow is represented by cloudy.
-    if(code==45||code==48)return 9;
-    if(code==95||code==96||code==99)return 8;
-    if(code==51||code==53||code==55||code==56||code==57||
-       (code>=61&&code<=67)||(code>=80&&code<=82))return 8;
-    if(code==0)return (cloudCover>=75.0||precipitation>=0.1)?4:1;
-    if(code==1)return cloudCover>=60.0?4:1;
-    if(code==2)return cloudCover>=45.0?4:1;
-    if(code==3)return 4;
-    if(code==71||code==73||code==75||code==77||code==85||code==86)return 4;
+    // GTA SA weather IDs are regional timecycle presets, not generic states:
+    // 1=Sunny LA, 4=Cloudy LA, 8=Rainy SF, 9=Foggy SF.
+    // Snow has no native preset and falls back to cloudy.
+    if (code == 45 || code == 48) return 9;
+    if (code == 95 || code == 96 || code == 99) return 8;
+
+    // GTA has no dedicated drizzle preset. Very light drizzle is represented
+    // by cloudy rather than forcing the full native rainy-SF profile.
+    if (code == 51 || code == 53 || code == 55 ||
+        code == 56 || code == 57) {
+        return precipitation < 0.2 ? 4 : 8;
+    }
+    if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82))
+        return 8;
+
+    if (code == 0 || code == 1 || code == 2) {
+        const bool wasCloudy = previousTarget == 4;
+        double enterCloudy = 80.0;
+        double leaveCloudy = 60.0;
+        if (code == 1) {
+            enterCloudy = 65.0;
+            leaveCloudy = 45.0;
+        } else if (code == 2) {
+            enterCloudy = 50.0;
+            leaveCloudy = 30.0;
+        }
+        const double threshold = wasCloudy ? leaveCloudy : enterCloudy;
+        if (precipitation >= 0.2) return 8;
+        return cloudCover >= threshold ? 4 : 1;
+    }
+
+    if (code == 3 || code == 71 || code == 73 || code == 75 ||
+        code == 77 || code == 85 || code == 86)
+        return 4;
+
     return -1;
 }
 
@@ -1161,7 +1188,8 @@ void WeatherRefreshWorker() {
                 g_lastWeatherCode.store(code);
                 const short mappedWeather = ToGtaWeather(
                     code, g_weatherPrecipitationTenths.load() / 10.0,
-                    g_weatherCloudCover.load(), g_weatherWindSpeed.load());
+                    g_weatherCloudCover.load(), g_weatherWindSpeed.load(),
+                    g_lastGtaWeather.load());
                 if (mappedWeather < 0) {
                     RTWError("Refusing unsupported WMO code %d.", code);
                 } else {
@@ -1283,7 +1311,15 @@ void RestoreOfflineForecastAndAstronomy() {
 void StartWeatherRefreshWorker() {
     bool expected = false;
     if (!g_weatherWorkerStarted.compare_exchange_strong(expected, true)) return;
-    std::thread(WeatherRefreshWorker).detach();
+    try {
+        std::thread(WeatherRefreshWorker).detach();
+    } catch (const std::system_error& error) {
+        g_weatherWorkerStarted.store(false);
+        RTWError("Could not start weather worker thread: %s", error.what());
+    } catch (...) {
+        g_weatherWorkerStarted.store(false);
+        RTWError("Could not start weather worker thread: unknown system error.");
+    }
 }
 DECL_HOOKv(ClockUpdate) {
 #if defined(AML64)
@@ -1302,15 +1338,16 @@ DECL_HOOKv(ClockUpdate) {
         if (code >= 0) {
             const short mappedWeather = ToGtaWeather(
                 code, g_weatherPrecipitationTenths.load() / 10.0,
-                g_weatherCloudCover.load(), g_weatherWindSpeed.load());
+                g_weatherCloudCover.load(), g_weatherWindSpeed.load(),
+                g_lastGtaWeather.load());
             if (mappedWeather < 0) {
                 RTWError("Weather update skipped: WMO code %d has no verified GTA mapping.", code);
-            } else if (!g_weatherFunctionReady.load()) {
-                RTWError("Weather update skipped: ForceWeatherNow is unavailable for this game library.");
+            } else if (!g_weatherCommandReady.load()) {
+                RTWError("Weather update skipped: verified SA Utils native weather command interface is unavailable.");
             } else {
                 const int previous = g_lastGtaWeather.load();
                 if (previous != mappedWeather) {
-                    if (!sautils || !g_weatherFunctionReady.load()) {
+                    if (!sautils || !g_weatherCommandReady.load()) {
                         RTWError("Native weather transition skipped: SA Utils command interface is unavailable.");
                     } else {
                         // 01B5 is GTA's FORCE_WEATHER opcode. Unlike 01B6
@@ -1627,7 +1664,7 @@ ON_ALL_MODS_LOAD() {
     if (gameLength == 0)
         RTWError("libGTASA.so length is unavailable; fixed-RVA clock hook is disabled for safety.");
     const bool weatherCommandReady = targetGameVerified && sautils != nullptr;
-    g_weatherFunctionReady.store(weatherCommandReady);
+    g_weatherCommandReady.store(weatherCommandReady);
     if (!weatherCommandReady)
         RTWError("Native weather transition is disabled because the verified SA Utils command interface is unavailable.");
     if (clockRvaInRange) {
