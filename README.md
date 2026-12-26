@@ -4,7 +4,7 @@ ARM64 AML plugin source for GTA:SA Android 2.10.
 
 ## Features
 - Synchronizes the GTA clock to Android's local device time on every clock-update hook, correcting scripted time overrides such as Wanted/Busted respawns on the next game clock update.
-- Adds a `RealTime World` settings tab through SA Utils, accessible from the game's Settings screen from both the main menu and pause menu.
+- Registers a `RealTime World` settings tab through SA Utils. The exact menu entry point depends on the installed SA Utils build and is not hardcoded by this plugin.
 - Provides persistent `Enable`, `Sync Time`, and `Sync Weather` ON/OFF toggles (all default to ON).
 - Fetches current weather from Open-Meteo and maps it to GTA:SA weather.
 - Refines weather mapping using current precipitation and cloud cover; wind speed is retained as telemetry but is deliberately not used alone to infer rain or thunderstorms. GTA weather updates only when the mapped in-game condition changes, even if the broad WMO code stays the same.
@@ -103,7 +103,7 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Location Preset mode stores the last successful WMO weather code and its precipitation, cloud-cover, wind and timestamp values separately for each of the 10 presets. Switching presets therefore cannot reuse another preset's weather cache.
 - Device mode continues to use its existing shared cache. A preset with no saved weather data waits for a successful fetch instead of borrowing data from a different location.
 - File diagnostics are controlled by `[Settings] LogEnabled` (default `1`). When enabled, `realtimeworld.log` is automatically created when the plugin finishes loading. The plugin checks the unprotected layout under `GetInternalPath()/Android_unprotected/data/com.rockstargames.gtasa/files`, then the standard `GetAndroidDataPath()` location, and finally private app storage. A candidate is accepted only after its directory is created/verified and the log file is successfully opened for append. The selected, verified full file path is written automatically to `[Settings] LogPath`. When `LogEnabled = 0`, the plugin still discovers and records a writable destination using a temporary probe file, but it does not create or write `realtimeworld.log`; `LogPath` remains the discovered destination (or `unavailable` if none can be verified). The active log rotates after 1 MiB to `realtimeworld.log.old`. AML's own logger remains available independently.
-- Weather mapping now handles drizzle separately from heavier rain, retains conservative snow fallback, reserves thunderstorm states for WMO thunderstorm codes, and rejects unknown WMO values rather than treating them as clear weather.
+- Weather mapping keeps drizzle, heavier rain, snow fallback, and thunderstorm handling conservative. Unknown WMO values are rejected rather than treated as clear weather.
 - Moon diagnostics now store approximate lunar age (days) and illumination percentage alongside the eight-phase index. These are informational calculations; they do not alter GTA's moon or lighting visuals.
 - The lunar values use a mean synodic-month approximation and are not a precision astronomical ephemeris.
 
@@ -137,3 +137,16 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Resets the plugin's remembered weather state when weather sync is disabled or the active sync mode/preset changes, so a later re-enable or location switch can apply its first valid result.
 - This design reduces overlap with graphics mods, but cannot guarantee compatibility with another plugin that also forces GTA weather or hooks the same game functions. Conflicting weather controllers should not be enabled simultaneously.
 - Version 0.9 routes weather changes through GTA opcode 01B5 (`FORCE_WEATHER`), not 01B6 (`FORCE_WEATHER_NOW`). The engine's own weather update/interpolation logic handles the transition. This must still be verified in-game on the exact GTA:SA Android 2.10 ARM64 installation.
+
+
+## Version 0.10 weather stability and compatibility audit
+- Adds cloud-cover hysteresis for clear/partly-cloudy/overcast transitions. Different enter/leave thresholds reduce rapid clear/cloudy target oscillation when live cloud-cover values fluctuate near a boundary.
+- Maps very light drizzle to the cloudy native profile and stronger drizzle to the rainy native profile using current precipitation. GTA SA has no separate light-drizzle visual preset, so this remains an approximation rather than a custom rain-intensity renderer.
+- Renames the internal weather readiness state to reflect that the plugin uses the verified SA Utils script-command interface, not a direct ForceWeatherNow function.
+- Rejects malformed JSON whitespace consistently in the scoped current-object numeric reader.
+- Guards worker-thread creation failures so resource exhaustion is logged and does not leave the worker marked as started.
+- Keeps the rendering boundary unchanged: no SkyGfx hooks, shader writes, timecycle-file edits, or post-processing modifications are introduced. The same native weather command path is used whether SkyGfx is present or absent.
+- The worker remains process-lifetime/detached because the current AML integration does not provide a verified safe unload lifecycle in this source. Runtime unload is not supported or claimed.
+- Hook coexistence with arbitrary plugins cannot be guaranteed: another plugin may hook ClockUpdate, change the game clock, or issue competing weather commands. This release avoids adding more game/rendering hooks but does not claim universal conflict prevention.
+- Hysteresis state uses RealTime World's last requested native weather target; it cannot detect an independent weather override performed later by another plugin.
+- Build/ELF/export checks do not replace runtime testing on the exact installed GTA:SA Android 2.10 ARM64 APK, with and without the user's graphics-mod stack.
