@@ -9,7 +9,7 @@ ARM64 AML plugin source for GTA:SA Android 2.10.
 - Fetches current weather from Open-Meteo and maps it to GTA:SA weather.
 - Refines weather mapping using current precipitation and cloud cover; wind speed is retained as telemetry but is deliberately not used alone to infer rain or thunderstorms. GTA weather updates only when the mapped in-game condition changes, even if the broad WMO code stays the same.
 - Checks for weather changes on a configurable 5, 15, 30, or 60-minute interval using a background worker; only changed weather is applied on the game thread, keeping network I/O out of the frame hook.
-- Applies the selected verified GTA weather ID directly when the mapped real-world condition changes; no artificial intermediate weather stages are inserted.
+- Uses a conservative native-state weather transition for changes after the first known in-game state. It routes common clear/cloudy/rain/storm/fog changes through verified intermediate GTA weather IDs.
 - Stores the last successfully fetched weather code in AML persistent storage for offline fallback.
 - Caches current temperature, apparent temperature, humidity, pressure, wind direction, UV index, daylight flag, daily forecast high/low, rain probability, daily UV maximum, sunrise/sunset, and moon phase for offline inspection through AML diagnostics.
 - Does not require GTA:SA location permission: Device mode estimates location from the public IP address; Location Preset mode reads coordinates from the INI.
@@ -53,7 +53,7 @@ Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset1
 - Requires SA Utils 1.5.1.0 or newer for the in-game settings tab.
 - Game function RVAs are specific to that exact `libGTASA.so`; other game builds may not be compatible.
 - Weather is checked online at startup and at the selected 5/15/30/60-minute interval while enabled. Failed requests use bounded retry delays (1, 2, 4, 8, then 15 minutes) before returning to the selected refresh interval. If the reported weather changes, it is queued and applied on the game thread. The last successful values are cached and used offline; offline mode cannot detect new real-world changes.
-- Weather changes use native GTA weather states directly; the plugin does not interpolate visual parameters or insert artificial transition stages.
+- Weather transitions advance one native GTA state at a time with a 25-second minimum hold. This is temporal staging, not continuous blending of rain, clouds, fog, or lighting.
 - Cached forecast and astronomy values are logged/restored for offline diagnostics; this build does not add an in-game forecast display or change GTA's moon/solar lighting visuals.
 - Weather code mapping to GTA:SA weather IDs is approximate.
 - The clock correction change compiles for ARM64 but still requires on-device testing of Wanted/Busted respawns. No claim of runtime verification is made.
@@ -124,4 +124,13 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - The scheduler still starts from OnAllModsLoaded; the source does not claim a guaranteed exact main-menu callback. The worker remains detached because AML's unload callback is documented as not guaranteed; safe runtime unload and arbitrary third-party hook coexistence cannot be guaranteed.
 - Build and ELF checks do not replace on-device testing on the exact GTA:SA Android 2.10 ARM64 APK.
 
-- Version 0.6 removes the staged-transition subsystem to reduce state, timing complexity, and interference with the game's own weather behavior; only one validated native weather state is queued for the game thread.
+- Version 0.7 adds a bounded native weather transition sequence. The first weather application (when the current GTA weather is unknown) remains immediate; later changes are staged from the plugin's last applied native state. Disabling weather sync clears the pending transition.
+
+
+## Version 0.7 natural weather transition
+- A new validated target is staged through native GTA weather IDs only: clear (5), cloudy (8), rain (13), thunderstorm (18), and fog (19).
+- Common paths avoid abrupt category jumps, for example clear → cloudy → rain → thunderstorm, and storm/rain → cloudy → clear.
+- At most one state is applied every 25 seconds from the existing ClockUpdate game-thread hook. No worker-thread calls into GTA, new hook, shader, or custom rendering path is added.
+- First application is immediate because the plugin cannot safely infer the game's current weather state from the existing verified interface. Subsequent transitions use the last state applied by this plugin.
+- A new target replaces an in-progress target; disabling the plugin or weather synchronization cancels the transition.
+- This provides a slower, more natural sequence of native weather categories, not true atmospheric simulation or frame-by-frame visual blending. Other weather-controlling mods can still override these states; simultaneous weather controllers cannot be guaranteed compatible.
