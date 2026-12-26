@@ -126,7 +126,7 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 
 ## Version 0.8 compatibility and weather stability audit
 - Removes the 25-second staged weather sequence. A validated weather result now produces at most one direct native weather update on the existing game-thread hook; duplicate mapped states are skipped.
-- No intermediate weather IDs are injected, reducing the chance of visible weather flicker caused by the plugin itself.
+- No intermediate weather IDs are injected, reducing the chance of visible weather flicker caused by the plugin itself. Device weather cache persistence is performed by the background worker, not the per-frame game hook.
 - Does not install graphics hooks, replace shaders, modify timecycle files, or change SkyGfx rendering. The plugin remains limited to clock synchronization, weather mapping/application, network retrieval, and cached telemetry.
 - Resets the plugin's remembered weather state when weather sync is disabled or the active sync mode/preset changes, so a later re-enable or location switch can apply its first valid result.
 - This design reduces overlap with graphics mods, but cannot guarantee compatibility with another plugin that also forces GTA weather or hooks the same game functions. Conflicting weather controllers should not be enabled simultaneously.
