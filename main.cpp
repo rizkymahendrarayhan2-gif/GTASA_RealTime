@@ -167,10 +167,6 @@ std::atomic<int> g_lastClockLogStamp{-1};
 std::atomic<int64_t> g_lastClockErrorLogMs{0};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<int> g_lastGtaWeather{-1};
-std::atomic<int> g_weatherTransitionTarget{-1};
-std::atomic<int> g_weatherTransitionWmoCode{-1};
-std::atomic<int> g_weatherTransitionNext{-1};
-std::atomic<int64_t> g_weatherTransitionLastMs{0};
 
 std::atomic<int> g_weatherPrecipitationTenths{0};
 std::atomic<int> g_weatherCloudCover{0};
@@ -1106,7 +1102,6 @@ bool FetchWeatherCode(int& code) {
 #endif
 }
 
-void BeginWeatherTransition(int weatherCode);
 
 void WeatherRefreshWorker() {
     int consecutiveFailures = 0;
@@ -1166,7 +1161,7 @@ void WeatherRefreshWorker() {
                 if (mappedWeather < 0) {
                     RTWError("Refusing unsupported WMO code %d.", code);
                 } else if (g_lastGtaWeather.load() != mappedWeather) {
-                    BeginWeatherTransition(code);
+                    g_pendingWeather.store(code);
                     RTWInfo("Validated weather update queued (GTA %d, WMO %d).",
                             mappedWeather, code);
                 } else {
@@ -1207,90 +1202,6 @@ void WeatherRefreshWorker() {
 
         nextRefresh = std::chrono::steady_clock::now() +
                       std::chrono::seconds(delaySeconds);
-    }
-}
-
-// Weather transitions use only the five GTA weather IDs already verified by
-// this plugin. This is a staged transition (not engine-level interpolation).
-// Each intermediate state is held briefly to avoid an abrupt one-frame jump.
-int NextWeatherTransitionStep(int current, int target) {
-    if (current == target) return target;
-    if (target == 18) { // thunderstorm: clear -> cloudy -> rain -> storm
-        if (current == 5) return 8;
-        if (current == 8) return 13;
-        if (current == 13) return 18;
-        if (current == 19) return 8;
-    }
-    if (target == 19) { // fog
-        if (current != 8) return 8;
-        return 19;
-    }
-    if (target == 13) { // rain
-        if (current == 5 || current == 19) return 8;
-        if (current == 8) return 13;
-    }
-    if (target == 8) return 8;
-    if (target == 5) { // clear
-        if (current == 18 || current == 13 || current == 19) return 8;
-        if (current == 8) return 5;
-    }
-    return target;
-}
-
-void BeginWeatherTransition(int weatherCode) {
-    const short target = ToGtaWeather(
-        weatherCode, g_weatherPrecipitationTenths.load() / 10.0,
-        g_weatherCloudCover.load(), g_weatherWindSpeed.load());
-    if (g_lastGtaWeather.load() < 0 || g_lastGtaWeather.load() == target) {
-        g_weatherTransitionTarget.store(-1);
-        g_weatherTransitionNext.store(-1);
-        g_pendingWeather.store(weatherCode);
-        return;
-    }
-    g_weatherTransitionTarget.store(target);
-    g_weatherTransitionWmoCode.store(weatherCode);
-    g_weatherTransitionNext.store(
-        NextWeatherTransitionStep(g_lastGtaWeather.load(), target));
-    g_weatherTransitionLastMs.store(0);
-    RTWInfo("Staged weather transition started: GTA weather %d -> %d.",
-                 g_lastGtaWeather.load(), target);
-}
-
-void UpdateWeatherTransition() {
-    if (!g_enabled.load() || !g_syncWeather.load() || !g_game) return;
-    const int target = g_weatherTransitionTarget.load();
-    if (target < 0) return;
-    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    const int64_t lastMs = g_weatherTransitionLastMs.load();
-    if (lastMs != 0 && nowMs - lastMs < 2500) return;
-    int next = g_weatherTransitionNext.load();
-    if (next < 0) return;
-    using Fn = void (*)(short);
-    if (!g_weatherFunctionReady.load()) {
-        RTWError("Weather transition stopped: ForceWeatherNow RVA is unavailable for this game library.");
-        g_weatherTransitionTarget.store(-1);
-        g_weatherTransitionNext.store(-1);
-        return;
-    }
-    reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(static_cast<short>(next));
-    g_lastGtaWeather.store(next);
-    g_weatherTransitionLastMs.store(nowMs);
-    if (next == target) {
-        const int wmoCode = g_weatherTransitionWmoCode.exchange(-1);
-        if (wmoCode >= 0 && wmoCode <= 99) {
-            if (g_syncMode.load() == 0) {
-                RTWMLSSetInt("cached_weather_code", wmoCode);
-                RTWMLSSetInt("cached_weather_timestamp",
-                    static_cast<int32_t>(std::time(nullptr)));
-                RTWMLSSaveFile();
-            }
-        }
-        g_weatherTransitionTarget.store(-1);
-        g_weatherTransitionNext.store(-1);
-        RTWInfo("Staged weather transition completed at GTA weather %d.", target);
-    } else {
-        g_weatherTransitionNext.store(NextWeatherTransitionStep(next, target));
     }
 }
 
@@ -1384,20 +1295,17 @@ DECL_HOOKv(ClockUpdate) {
                 }
                 reinterpret_cast<Fn>(g_game + kForceWeatherNowRva)(mappedWeather);
                 g_lastGtaWeather.store(mappedWeather);
-                g_weatherTransitionTarget.store(-1);
-                g_weatherTransitionNext.store(-1);
                 if (g_syncMode.load() == 0) {
                     RTWMLSSetInt("cached_weather_code", code);
                     RTWMLSSetInt("cached_weather_timestamp",
                         static_cast<int32_t>(std::time(nullptr)));
                     RTWMLSSaveFile();
                 }
-                RTWInfo("Weather applied immediately from initial/offline cache (WMO %d).", code);
+                RTWInfo("Weather applied directly (GTA %d, WMO %d).", mappedWeather, code);
             } else {
                 RTWError("Cached WMO code %d has no verified GTA weather mapping; skipped.", code);
             }
         }
-        UpdateWeatherTransition();
     }
 #endif
 }
@@ -1443,9 +1351,6 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             }
             if (!enabled) {
                 g_pendingWeather.store(-1);
-                g_weatherTransitionTarget.store(-1);
-                g_weatherTransitionNext.store(-1);
-                g_weatherTransitionWmoCode.store(-1);
             }
             break;
         case ToggleSetting::SyncClock:
@@ -1477,9 +1382,6 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             break;
         case ToggleSetting::SyncMode: {
             g_pendingWeather.store(-1);
-            g_weatherTransitionTarget.store(-1);
-            g_weatherTransitionNext.store(-1);
-            g_weatherTransitionWmoCode.store(-1);
             g_syncMode.store(newValue);
             g_locationConfigGeneration.fetch_add(1);
             if (cfg) {
