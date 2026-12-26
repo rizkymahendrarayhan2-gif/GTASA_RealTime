@@ -653,8 +653,9 @@ short ToGtaWeather(int code, double precipitation, double cloudCover,
             leaveCloudy = 30.0;
         }
         const double threshold = wasCloudy ? leaveCloudy : enterCloudy;
-        if (precipitation >= 0.2) return 8;
-        return cloudCover >= threshold ? 4 : 1;
+        // If precipitation telemetry conflicts with a clear/partly-cloudy
+        // WMO code, prefer cloudy rather than inventing a rain condition.
+        return (cloudCover >= threshold || precipitation >= 0.2) ? 4 : 1;
     }
 
     if (code == 3 || code == 71 || code == 73 || code == 75 ||
