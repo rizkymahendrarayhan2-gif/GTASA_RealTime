@@ -1160,12 +1160,23 @@ void WeatherRefreshWorker() {
                     g_weatherCloudCover.load(), g_weatherWindSpeed.load());
                 if (mappedWeather < 0) {
                     RTWError("Refusing unsupported WMO code %d.", code);
-                } else if (g_lastGtaWeather.load() != mappedWeather) {
-                    g_pendingWeather.store(code);
-                    RTWInfo("Validated weather update queued (GTA %d, WMO %d).",
-                            mappedWeather, code);
                 } else {
-                    RTWInfo("Mapped GTA weather unchanged; no in-game update needed.");
+                    // Persist device-mode cache on the worker, never from the
+                    // per-frame game hook. Preset cache is saved by the fetch
+                    // path with its own coordinate identity.
+                    if (g_syncMode.load() == 0) {
+                        RTWMLSSetInt("cached_weather_code", code);
+                        RTWMLSSetInt("cached_weather_timestamp",
+                            static_cast<int32_t>(std::time(nullptr)));
+                        RTWMLSSaveFile();
+                    }
+                    if (g_lastGtaWeather.load() != mappedWeather) {
+                        g_pendingWeather.store(code);
+                        RTWInfo("Validated weather update queued (GTA %d, WMO %d).",
+                                mappedWeather, code);
+                    } else {
+                        RTWInfo("Mapped GTA weather unchanged; no in-game update needed.");
+                    }
                 }
             }
         }
@@ -1306,15 +1317,6 @@ DECL_HOOKv(ClockUpdate) {
                             mappedWeather);
                 }
 
-                // Persist only validated data after it has reached the
-                // game-thread application path. Device cache is shared; preset
-                // cache was already saved with its own coordinates by worker.
-                if (g_syncMode.load() == 0) {
-                    RTWMLSSetInt("cached_weather_code", code);
-                    RTWMLSSetInt("cached_weather_timestamp",
-                        static_cast<int32_t>(std::time(nullptr)));
-                    RTWMLSSaveFile();
-                }
             }
         }
     } else {
