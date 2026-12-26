@@ -7,7 +7,7 @@ ARM64 AML plugin source for GTA:SA Android 2.10.
 - Adds a `RealTime World` settings tab through SA Utils, accessible from the game's Settings screen from both the main menu and pause menu.
 - Provides persistent `Enable`, `Sync Time`, and `Sync Weather` ON/OFF toggles (all default to ON).
 - Fetches current weather from Open-Meteo and maps it to GTA:SA weather.
-- Refines weather mapping using current precipitation, cloud cover, and wind speed; it updates GTA weather when the mapped in-game condition changes even if the broad WMO weather code stays the same.
+- Refines weather mapping using current precipitation and cloud cover; wind speed is retained as telemetry but is deliberately not used alone to infer rain or thunderstorms. GTA weather updates only when the mapped in-game condition changes, even if the broad WMO code stays the same.
 - Checks for weather changes on a configurable 5, 15, 30, or 60-minute interval using a background worker; only changed weather is applied on the game thread, keeping network I/O out of the frame hook.
 - Offers staged weather changes between verified GTA weather states, avoiding direct jumps for common clear/cloudy/rain/storm/fog transitions. This is a discrete transition, not visual interpolation.
 - Stores the last successfully fetched weather code in AML persistent storage for offline fallback.
@@ -106,3 +106,9 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Weather mapping now handles drizzle separately from heavier rain, retains conservative snow fallback, reserves thunderstorm states for WMO thunderstorm codes, and rejects unknown WMO values rather than treating them as clear weather.
 - Moon diagnostics now store approximate lunar age (days) and illumination percentage alongside the eight-phase index. These are informational calculations; they do not alter GTA's moon or lighting visuals.
 - The lunar values use a mean synodic-month approximation and are not a precision astronomical ephemeris.
+
+
+## Version 0.5 reliability audit
+- In-flight synchronization results are discarded if Enable, Sync Time, or Sync Weather settings change while a provider request is running. This prevents an older request from re-queuing weather after synchronization was disabled and re-enabled.
+- Log wording distinguishes the current-condition weather cache from the separate daily forecast weather code; these WMO values can legitimately differ because they describe different time ranges.
+- Build success verifies the ARM64 binary and AML exports only. Runtime stability, game-function RVA behavior, and interactions with other mods still require testing on the exact GTA:SA 2.10 ARM64 installation.
