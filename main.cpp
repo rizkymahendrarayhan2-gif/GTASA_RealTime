@@ -1200,6 +1200,12 @@ void WeatherRefreshWorker() {
                         RTWMLSSetInt("cached_weather_code", code);
                         RTWMLSSetInt("cached_weather_timestamp",
                             static_cast<int32_t>(std::time(nullptr)));
+                        RTWMLSSetInt("cached_weather_precip_tenths",
+                            g_weatherPrecipitationTenths.load());
+                        RTWMLSSetInt("cached_weather_cloud_cover",
+                            g_weatherCloudCover.load());
+                        RTWMLSSetInt("cached_weather_wind_speed",
+                            g_weatherWindSpeed.load());
                         RTWMLSSaveFile();
                     }
                     if (g_lastGtaWeather.load() != mappedWeather) {
@@ -1386,6 +1392,13 @@ void QueueCachedWeather(){
   int32_t v=-1,ts=0;if(!RTWMLSGetInt("cached_weather_code",&v)||v<0||v>99){RTWInfo("No valid device weather cache.");return;}cached=v;
   bool has=RTWMLSGetInt("cached_weather_timestamp",&ts);std::time_t now=std::time(nullptr);
   age=has&&ts>0&&now>=ts?(long long)now-ts:-1;
+  int32_t cachedPrecip=0,cachedCloud=50,cachedWind=0;
+  RTWMLSGetInt("cached_weather_precip_tenths",&cachedPrecip);
+  RTWMLSGetInt("cached_weather_cloud_cover",&cachedCloud);
+  RTWMLSGetInt("cached_weather_wind_speed",&cachedWind);
+  g_weatherPrecipitationTenths.store(std::max(0,std::min(10000,(int)cachedPrecip)));
+  g_weatherCloudCover.store(std::max(0,std::min(100,(int)cachedCloud)));
+  g_weatherWindSpeed.store(std::max(0,std::min(1000,(int)cachedWind)));
  }
  // Cache is a temporary offline fallback, not a substitute for current
  // weather indefinitely. Unknown timestamps are rejected rather than treated
