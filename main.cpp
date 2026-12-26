@@ -338,6 +338,15 @@ bool GetPresetCoordinates(int preset, double& lat, double& lon) {
     return ValidCoordinates(lat, lon);
 }
 
+// Accept only a valid JSON value terminator after a parsed number. strtod alone
+// accepts numeric prefixes such as "12garbage", which must not be treated as
+// a valid provider response.
+bool IsJsonNumberTerminator(const char* end) {
+    if (!end) return false;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    return *end == '\0' || *end == ',' || *end == '}' || *end == ']';
+}
+
 // Device mode uses public-IP geolocation as a permission-free fallback.
 // It is approximate and may resolve to the carrier/VPN gateway, not the phone's GPS.
 bool IsPresetTimezoneReadyForCurrentLocation() {
@@ -396,7 +405,8 @@ bool GetDeviceCoordinates(double& lat, double& lon) {
             while (*p == ' ' || *p == '\t') ++p;
             char* end = nullptr;
             value = std::strtod(p, &end);
-            return end != p && std::isfinite(value);
+            return end != p && std::isfinite(value) &&
+                   IsJsonNumberTerminator(end);
         };
         return response && readNumber(latKey, lat) && readNumber(lonKey, lon) &&
                ValidCoordinates(lat, lon);
@@ -463,10 +473,13 @@ bool ReadJsonDouble(const char* json, const char* key, double& value) {
     const char* p = std::strstr(json, token);
     if (!p || !(p = std::strchr(p, ':'))) return false;
     ++p;
-    while (*p == ' ' || *p == '\t') ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
     char* end = nullptr;
-    value = std::strtod(p, &end);
-    return end != p && std::isfinite(value);
+    const double parsed = std::strtod(p, &end);
+    if (end == p || !std::isfinite(parsed) || !IsJsonNumberTerminator(end))
+        return false;
+    value = parsed;
+    return true;
 }
 
 bool ReadJsonDoubleInObject(const char* json, const char* objectKey,
@@ -487,8 +500,11 @@ bool ReadJsonDoubleInObject(const char* json, const char* objectKey,
     ++p;
     while (p < endObject && (*p == ' ' || *p == '\t')) ++p;
     char* end = nullptr;
-    value = std::strtod(p, &end);
-    return end != p && end <= endObject && std::isfinite(value);
+    const double parsed = std::strtod(p, &end);
+    if (end == p || end > endObject || !std::isfinite(parsed) ||
+        !IsJsonNumberTerminator(end)) return false;
+    value = parsed;
+    return true;
 }
 
 void SavePresetTimezoneOffset(int preset, int seconds,
@@ -612,7 +628,11 @@ short ToGtaWeather(int code,double precipitation,double cloudCover,double windSp
     if(code==51||code==53)return precipitation>=0.5?13:8;
     if(code==55||code==56||code==57||(code>=61&&code<=67)||(code>=80&&code<=82))return 13;
     if(code==0)return (cloudCover>=75.0||precipitation>=0.1)?8:5;
-    if(code==1||code==2||code==3)return 8;
+    // Preserve the distinction between mainly-clear, partly-cloudy and
+    // overcast reports instead of collapsing all three into GTA cloudy.
+    if(code==1)return cloudCover>=60.0?8:5;
+    if(code==2)return cloudCover>=45.0?8:5;
+    if(code==3)return 8;
     if(code==71||code==73||code==75||code==77||code==85||code==86)return 8;
     return -1;
 }
@@ -1058,7 +1078,7 @@ bool FetchWeatherCode(int& code) {
         RTWInfo("Open-Meteo and wttr.in responses were unusable; keeping cached weather.");
         return false;
     }
-    double precipitation = 0.0, cloudCover = 0.0, windSpeed = 0.0;
+    double precipitation = 0.0, cloudCover = 50.0, windSpeed = 0.0;
     ReadJsonDoubleInObject(response, "current", "precipitation", precipitation);
     ReadJsonDoubleInObject(response, "current", "cloud_cover", cloudCover);
     ReadJsonDoubleInObject(response, "current", "wind_speed_10m", windSpeed);
