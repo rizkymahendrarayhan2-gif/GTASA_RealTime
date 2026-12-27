@@ -159,3 +159,13 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - The native weather command log now states that the command was submitted; it does not claim the game confirmed the visible weather change because SA Utils' ScriptCommand return is documented only as a possibly returned script value, not an execution-success status.
 - No rendering hooks, shader edits, timecycle file edits, or SkyGfx-specific dependencies were added. Weather and clock synchronization remain separate from graphics rendering.
 - Build verification does not establish runtime behavior on a particular device or compatibility with every third-party weather/timecycle plugin.
+
+## Version 0.12 current-weather accuracy and mapping audit
+- Keeps current-condition WMO as the only input that selects the in-game weather. Daily forecast WMO and precipitation probability remain informational diagnostics and never trigger or predict an in-game change.
+- Expands native mapping coverage for freezing rain, freezing drizzle, thunderstorms, hail variants, snow, fog, rain showers, and all supported ordinary rain intensities. Unsupported WMO values remain rejected rather than being treated as clear.
+- Adds precipitation-aware hysteresis to drizzle mapping so borderline telemetry does not rapidly switch between cloudy and rainy. Clear/cloudy hysteresis remains in place.
+- Validates current precipitation, cloud-cover, and wind telemetry before storing it. Impossible values reject the response; missing optional telemetry is logged and receives conservative defaults.
+- Logs the validated current WMO and telemetry separately from the daily forecast. Wind is retained as diagnostic context only: GTA:SA has no distinct native wind-driven weather preset, so no fake wind visuals are generated.
+- Retains the last known-good cache with a 24-hour maximum age, bounded retry/backoff, and generation checks for mode/preset changes. A failed or invalid live response does not overwrite the valid cache.
+- Native GTA weather remains broad-profile mapping through opcode 01B5 (FORCE_WEATHER); GTA's own interpolation remains responsible for transitions. No render hooks, shader edits, timecycle file changes, or SkyGfx integration were added.
+- Build verification does not establish in-game runtime behavior; test on the exact GTA:SA Android 2.10 ARM64 installation is still required.
