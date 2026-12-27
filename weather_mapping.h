@@ -46,11 +46,14 @@ inline short ToGtaWeather(int code, double precipitationMm,
     if (code == 56 || code == 57) return 4;
     if (code == 66 || code == 67) return 8;
 
-    if (code >= 51 && code <= 55) {
-        // Enter rainy at 0.30 mm; once rainy, remain rainy down to 0.08 mm.
-        const double threshold = wasRainy ? 0.08 : 0.30;
+    if (code == 51) {
+        // Light drizzle needs a small measured precipitation signal to enter
+        // Rainy, but releases quickly once the signal disappears. Moderate and
+        // dense drizzle (53/55) are explicit wet conditions and map to Rainy.
+        const double threshold = wasRainy ? 0.02 : 0.05;
         return precipitationMm >= threshold ? 8 : 4;
     }
+    if (code == 53 || code == 55) return 8;
 
     if ((code >= 61 && code <= 65) ||
         (code >= 80 && code <= 82)) return 8;
