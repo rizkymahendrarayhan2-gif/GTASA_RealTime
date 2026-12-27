@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <initializer_list>
 
 int main() {
     using rtw::IsSupportedWmoCode;
@@ -23,7 +24,7 @@ int main() {
     assert(ToGtaWeather(55, 0.08, 100, 0, 8) == 8);
 
     // Partly-cloudy hysteresis.
-    assert(ToGtaWeather(2, 54, 54, 0, 1) == 1);
+    assert(ToGtaWeather(2, 0, 54, 0, 1) == 1);
     assert(ToGtaWeather(2, 0, 55, 0, 1) == 4);
     assert(ToGtaWeather(2, 0, 35, 0, 4) == 4);
     assert(ToGtaWeather(2, 0, 34, 0, 4) == 1);
