@@ -180,3 +180,12 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Build compatibility checks are still limited to the exact supported GTA SA Android 2.10 ARM64 binary and pinned AML/SA Utils interfaces. No universal compatibility guarantee is possible for plugins that independently hook ClockUpdate or force native weather.
 
 - v0.16 removes the unused lunar-phase calculations and cache writes; the plugin remains focused on real-time clock and native weather synchronization.
+
+
+## Version 0.17 clock-startup fix
+
+- For Location Preset mode with clock synchronization enabled, the worker now resolves the active preset's timezone before starting the larger weather refresh. This allows the game-thread clock hook to apply the real local time as soon as a valid timezone response is available, without waiting for weather parsing or a weather-provider fallback.
+- The small Open-Meteo timezone-only request is attempted first, followed by TimeAPI.io if needed. If both fail, weather refresh continues and the existing retry scheduler retries the missing timezone later.
+- Removed a redundant serial TimeAPI retry from the weather-download failure branch. This avoids stacking another full network timeout after the timezone providers have already been attempted.
+- No artificial startup delay was added. First sync still depends on the first successful timezone lookup (or a valid coordinate-matched cached offset); network/provider latency cannot be eliminated.
+- ClockUpdate RVA, native 01B5 weather command, detached AML worker, ARM64 target, and library filename remain unchanged.
