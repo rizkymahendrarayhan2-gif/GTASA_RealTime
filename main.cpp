@@ -668,18 +668,6 @@ bool CalculateSunEventUtc(int year, int month, int day, double latitude,
     return true;
 }
 
-double CalculateMoonAgeDays(std::time_t now){
-    constexpr double synodic=29.530588853,reference=947182440.0;
-    double age=std::fmod((static_cast<double>(now)-reference)/86400.0,synodic);
-    return age<0.0?age+synodic:age;
-}
-int CalculateMoonPhaseIndex(std::time_t now){
-    return static_cast<int>(std::floor(CalculateMoonAgeDays(now)/29.530588853*8.0+0.5))%8;
-}
-double CalculateMoonIllumination(std::time_t now){
-    return (1.0-std::cos(6.283185307179586*CalculateMoonAgeDays(now)/29.530588853))*50.0;
-}
-
 const char* FindDailyArray(const char* json, const char* key,
                            const char*& endObject) {
     endObject = nullptr;
@@ -772,13 +760,6 @@ void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
     } else {
         RTWInfo("Astronomy: sunrise/sunset unavailable at this latitude today (polar conditions).");
     }
-    const int moon = CalculateMoonPhaseIndex(now);
-    const double moonAge = CalculateMoonAgeDays(now), moonLight = CalculateMoonIllumination(now);
-    RTWMLSSetInt("rtw_moon_phase", moon);
-    RTWMLSSetInt("rtw_moon_age_tenths", static_cast<int32_t>(std::lround(moonAge*10.0)));
-    RTWMLSSetInt("rtw_moon_illumination", static_cast<int32_t>(std::lround(moonLight)));
-    RTWMLSSetInt("rtw_moon_timestamp", static_cast<int32_t>(now));
-    RTWInfo("Moon data: phase=%d/8, age=%.1f days, illumination=%.0f%% (approximate).",moon,moonAge,moonLight);
     // Current-condition telemetry is stored as scaled integers to keep MLS portable.
     double currentValue = 0.0;
     if (ReadJsonDoubleInObject(response, "current", "temperature_2m", currentValue))
@@ -1270,16 +1251,13 @@ void RestoreOfflineForecastAndAstronomy() {
     } else {
         RTWInfo("No valid offline forecast cache is available yet.");
     }
-    int32_t sunrise = -1, sunset = -1, moon = -1;
+    int32_t sunrise = -1, sunset = -1;
     const bool hasSunrise = RTWMLSGetInt("rtw_sunrise_utc_min", &sunrise);
     const bool hasSunset = RTWMLSGetInt("rtw_sunset_utc_min", &sunset);
-    const bool hasMoon = RTWMLSGetInt("rtw_moon_phase", &moon);
     if (hasSunrise && hasSunset && sunrise >= 0 && sunrise < 1440 &&
         sunset >= 0 && sunset < 1440)
         RTWInfo("Offline solar data restored: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
                      sunrise / 60, sunrise % 60, sunset / 60, sunset % 60);
-    if (hasMoon && moon >= 0 && moon <= 7)
-        RTWInfo("Offline moon phase restored (index %d of 8).", moon);
 
     int32_t tempMax = 0, tempMin = 0, rainChance = -1, uvMax = -1;
     const bool hasMax = RTWMLSGetInt("rtw_forecast_temp_max_tenths", &tempMax);

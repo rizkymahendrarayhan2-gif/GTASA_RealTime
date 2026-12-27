@@ -11,7 +11,7 @@ ARM64 AML plugin source for GTA:SA Android 2.10.
 - Checks for weather changes on a configurable 5, 15, 30, or 60-minute interval using a background worker; only changed weather is applied on the game thread, keeping network I/O out of the frame hook.
 - Uses GTA's native `FORCE_WEATHER` opcode (01B5) on the game thread when the mapped target changes. This lets `CWeather::Update` perform its built-in interpolation; the plugin does not call `FORCE_WEATHER_NOW` (01B6), inject intermediate IDs, or add graphics/rendering hooks.
 - Stores the last successfully fetched weather code in AML persistent storage for offline fallback.
-- Caches current temperature, apparent temperature, humidity, pressure, wind direction, UV index, daylight flag, daily forecast high/low, rain probability, daily UV maximum, sunrise/sunset, and moon phase for offline inspection through AML diagnostics.
+- Caches validated current-weather telemetry and daily forecast diagnostics for offline inspection through AML storage.
 - Does not require GTA:SA location permission: Device mode estimates location from the public IP address; Location Preset mode reads coordinates from the INI.
 
 ## Sync modes and location presets
@@ -84,7 +84,7 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Select the automatic weather refresh interval in the SA Utils tab: 5, 15, 30, or 60 minutes. The selection is saved in the plugin INI.
 - Current telemetry cached from Open-Meteo: temperature, apparent temperature, relative humidity, sea-level pressure, wind direction, UV index, and day/night flag.
 - Daily forecast cache: weather code, maximum precipitation probability, maximum/minimum temperature, and maximum UV index.
-- Sunrise and sunset local clock times are stored separately from the UTC solar calculation, and moon phase is cached.
+- Sunrise and sunset local clock times are stored separately from the UTC solar calculation.
 - Offline values are restored and reported in the AML log. They are informational cache data, not an in-game HUD or lighting overhaul.
 
 
@@ -104,8 +104,6 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Device mode continues to use its existing shared cache. A preset with no saved weather data waits for a successful fetch instead of borrowing data from a different location.
 - File diagnostics are controlled by `[Settings] LogEnabled` (default `1`). When enabled, `realtimeworld.log` is automatically created when the plugin finishes loading. The plugin checks the unprotected layout under `GetInternalPath()/Android_unprotected/data/com.rockstargames.gtasa/files`, then the standard `GetAndroidDataPath()` location, and finally private app storage. A candidate is accepted only after its directory is created/verified and the log file is successfully opened for append. The selected, verified full file path is written automatically to `[Settings] LogPath`. When `LogEnabled = 0`, the plugin still discovers and records a writable destination using a temporary probe file, but it does not create or write `realtimeworld.log`; `LogPath` remains the discovered destination (or `unavailable` if none can be verified). The active log rotates after 1 MiB to `realtimeworld.log.old`. AML's own logger remains available independently.
 - Weather mapping keeps drizzle, heavier rain, snow fallback, and thunderstorm handling conservative. Unknown WMO values are rejected rather than treated as clear weather.
-- Moon diagnostics now store approximate lunar age (days) and illumination percentage alongside the eight-phase index. These are informational calculations; they do not alter GTA's moon or lighting visuals.
-- The lunar values use a mean synodic-month approximation and are not a precision astronomical ephemeris.
 
 
 ## Version 0.5 reliability audit
@@ -180,3 +178,5 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Keeps the game integration limited to the existing verified GTA SA 2.10 ARM64 clock hook and native 01B5 weather command on the game thread. No render hooks, shader edits, timecycle modifications, or graphics-mod-specific integration are introduced.
 - The AML SDK documents its unload callback as not guaranteed. Therefore the network worker remains process-lifetime/detached; this release does not claim safe hot-unload. Users should restart the game to unload/update the plugin.
 - Build compatibility checks are still limited to the exact supported GTA SA Android 2.10 ARM64 binary and pinned AML/SA Utils interfaces. No universal compatibility guarantee is possible for plugins that independently hook ClockUpdate or force native weather.
+
+- v0.16 removes the unused lunar-phase calculations and cache writes; the plugin remains focused on real-time clock and native weather synchronization.
