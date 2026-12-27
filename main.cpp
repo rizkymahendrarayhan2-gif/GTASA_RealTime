@@ -19,7 +19,7 @@
 #include <thread>
 #include <system_error>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.11, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.12, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -625,43 +625,49 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
 // oscillation when provider telemetry fluctuates around a boundary.
 short ToGtaWeather(int code, double precipitation, double cloudCover,
                    double windSpeed, int previousTarget) {
-    (void)windSpeed;
+    // GTA only exposes broad native weather profiles. Telemetry refines the
+    // choice, but never fabricates visual rain/wind intensity.
+    const bool wasRainy = previousTarget == 8;
+    const double rainEnterMm = wasRainy ? 0.15 : 0.30;
+    const double rainLeaveMm = wasRainy ? 0.08 : 0.30;
+    (void)windSpeed; // retained for diagnostics; GTA has no wind-intensity preset.
 
-    // GTA SA weather IDs are regional timecycle presets, not generic states:
-    // 1=Sunny LA, 4=Cloudy LA, 8=Rainy SF, 9=Foggy SF.
-    // Snow has no native preset and falls back to cloudy.
+    // Fog.
     if (code == 45 || code == 48) return 9;
-    if (code == 95 || code == 96 || code == 99) return 8;
 
-    // GTA has no dedicated drizzle preset. Very light drizzle is represented
-    // by cloudy rather than forcing the full native rainy-SF profile.
-    if (code == 51 || code == 53 || code == 55 ||
-        code == 56 || code == 57) {
-        return precipitation < 0.2 ? 4 : 8;
-    }
-    if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82))
+    // Thunderstorms (including hail variants) have no dedicated generic
+    // thunderstorm state in GTA:SA; use its native rainy profile.
+    if (code == 95 || code == 96 || code == 97 || code == 98 || code == 99)
         return 8;
 
-    if (code == 0 || code == 1 || code == 2) {
-        const bool wasCloudy = previousTarget == 4;
-        double enterCloudy = 80.0;
-        double leaveCloudy = 60.0;
-        if (code == 1) {
-            enterCloudy = 65.0;
-            leaveCloudy = 45.0;
-        } else if (code == 2) {
-            enterCloudy = 50.0;
-            leaveCloudy = 30.0;
-        }
-        const double threshold = wasCloudy ? leaveCloudy : enterCloudy;
-        // If precipitation telemetry conflicts with a clear/partly-cloudy
-        // WMO code, prefer cloudy rather than inventing a rain condition.
-        return (cloudCover >= threshold || precipitation >= 0.2) ? 4 : 1;
+    // Freezing drizzle/rain and ordinary drizzle.
+    if (code == 56 || code == 57) return 4; // no freezing-rain visual equivalent
+    if (code == 66 || code == 67) return 8;
+    if (code >= 51 && code <= 55) {
+        const bool meaningfulRain = precipitation >= rainEnterMm ||
+            (wasRainy && precipitation >= rainLeaveMm);
+        return meaningfulRain ? 8 : 4;
     }
 
-    if (code == 3 || code == 71 || code == 73 || code == 75 ||
-        code == 77 || code == 85 || code == 86)
+    // Rain and rain showers, including all supported intensity levels.
+    if ((code >= 61 && code <= 65) || code == 80 || code == 81 || code == 82)
+        return 8;
+
+    // Snow has no native snow preset; use cloudy as a conservative fallback.
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86)
         return 4;
+
+    // Clear / mainly clear / partly cloudy: use cloud-cover hysteresis.
+    if (code == 0 || code == 1 || code == 2 || code == 3) {
+        if (code == 3) return 4;
+        const bool wasCloudy = previousTarget == 4;
+        double enterCloudy = code == 0 ? 85.0 : (code == 1 ? 70.0 : 55.0);
+        double leaveCloudy = code == 0 ? 65.0 : (code == 1 ? 50.0 : 35.0);
+        const double threshold = wasCloudy ? leaveCloudy : enterCloudy;
+        // Contradictory precipitation telemetry must not invent rain for a
+        // clear WMO state; cloudy is the conservative native alternative.
+        return cloudCover >= threshold || precipitation >= 0.30 ? 4 : 1;
+    }
 
     return -1;
 }
@@ -1117,14 +1123,27 @@ bool FetchWeatherCode(int& code) {
         return false;
     }
     double precipitation = 0.0, cloudCover = 50.0, windSpeed = 0.0;
-    ReadJsonDoubleInObject(response, "current", "precipitation", precipitation);
-    ReadJsonDoubleInObject(response, "current", "cloud_cover", cloudCover);
-    ReadJsonDoubleInObject(response, "current", "wind_speed_10m", windSpeed);
-    // Bound provider values before converting to integers. This also keeps
-    // malformed/extreme JSON from overflowing the game's weather telemetry.
-    precipitation = std::max(0.0, std::min(1000.0, precipitation));
-    cloudCover = std::max(0.0, std::min(100.0, cloudCover));
-    windSpeed = std::max(0.0, std::min(1000.0, windSpeed));
+    const bool hasPrecipitation =
+        ReadJsonDoubleInObject(response, "current", "precipitation", precipitation);
+    const bool hasCloudCover =
+        ReadJsonDoubleInObject(response, "current", "cloud_cover", cloudCover);
+    const bool hasWindSpeed =
+        ReadJsonDoubleInObject(response, "current", "wind_speed_10m", windSpeed);
+    // Reject impossible telemetry instead of silently clamping corrupt data.
+    if ((hasPrecipitation && (precipitation < 0.0 || precipitation > 1000.0)) ||
+        (hasCloudCover && (cloudCover < 0.0 || cloudCover > 100.0)) ||
+        (hasWindSpeed && (windSpeed < 0.0 || windSpeed > 400.0))) {
+        RTWError("Current weather telemetry rejected: out-of-range precipitation/cloud/wind value.");
+        return false;
+    }
+    if (!hasPrecipitation || !hasCloudCover || !hasWindSpeed) {
+        RTWInfo("Current weather telemetry partial: precipitation=%s, cloud_cover=%s, wind_speed=%s; conservative defaults used for missing fields.",
+            hasPrecipitation ? "valid" : "missing",
+            hasCloudCover ? "valid" : "missing",
+            hasWindSpeed ? "valid" : "missing");
+    }
+    RTWInfo("Current weather validated: WMO=%d, precipitation=%.1f mm, cloud=%d%%, wind=%.1f km/h.",
+        code, precipitation, static_cast<int>(std::lround(cloudCover)), windSpeed);
     g_weatherPrecipitationTenths.store(static_cast<int>(std::lround(precipitation * 10.0)));
     g_weatherCloudCover.store(static_cast<int>(std::lround(cloudCover)));
     g_weatherWindSpeed.store(static_cast<int>(std::lround(windSpeed)));
