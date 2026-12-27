@@ -189,3 +189,5 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Removed a redundant serial TimeAPI retry from the weather-download failure branch. This avoids stacking another full network timeout after the timezone providers have already been attempted.
 - No artificial startup delay was added. First sync still depends on the first successful timezone lookup (or a valid coordinate-matched cached offset); network/provider latency cannot be eliminated.
 - ClockUpdate RVA, native 01B5 weather command, detached AML worker, ARM64 target, and library filename remain unchanged.
+
+- Drizzle mapping is more responsive: WMO 51 uses a 0.05 mm entry / 0.02 mm release threshold, while WMO 53 and 55 map directly to Rainy because they explicitly represent moderate/dense drizzle. This avoids incorrectly downgrading moderate drizzle to Cloudy when Open-Meteo reports a small hourly precipitation amount.
