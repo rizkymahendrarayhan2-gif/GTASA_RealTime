@@ -164,6 +164,7 @@ constexpr const char* kSettings = "Settings";
 uintptr_t g_game = 0;
 std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
 std::atomic<int> g_pendingGtaWeather{-1};
+std::atomic<unsigned int> g_pendingWeatherGeneration{0};
 std::atomic<int> g_lastClockLogStamp{-1};
 std::atomic<int64_t> g_lastClockErrorLogMs{0};
 std::atomic<int> g_lastWeatherCode{-1};
@@ -1170,6 +1171,8 @@ void WeatherRefreshWorker() {
         if (g_enabled.load() && (needWeather || needPresetTimezone)) {
             attemptedFetch = true;
             const unsigned int fetchGeneration = g_locationConfigGeneration.load();
+            const int fetchMode = g_syncMode.load();
+            const int fetchPreset = g_activePreset.load();
             int code = -1;
             const unsigned int controlGeneration = g_syncControlGeneration.load();
             fetchSucceeded = FetchWeatherCode(code);
@@ -1185,8 +1188,10 @@ void WeatherRefreshWorker() {
 
             // A preset/mode change can happen after response validation but before
             // queueing. Never apply results from an obsolete generation.
-            if (fetchGeneration != g_locationConfigGeneration.load()) {
-                RTWInfo("Discarding completed sync work for an outdated location generation.");
+            if (fetchGeneration != g_locationConfigGeneration.load() ||
+                fetchMode != g_syncMode.load() ||
+                (fetchMode == 1 && fetchPreset != g_activePreset.load())) {
+                RTWInfo("Discarding completed sync work for an outdated mode/preset generation.");
                 fetchSucceeded = false;
             }
 
@@ -1202,7 +1207,7 @@ void WeatherRefreshWorker() {
                     // Persist device-mode cache on the worker, never from the
                     // per-frame game hook. Preset cache is saved by the fetch
                     // path with its own coordinate identity.
-                    if (g_syncMode.load() == 0) {
+                    if (fetchMode == 0) {
                         RTWMLSSetInt("cached_weather_code", code);
                         RTWMLSSetInt("cached_weather_timestamp",
                             static_cast<int32_t>(std::time(nullptr)));
@@ -1218,12 +1223,22 @@ void WeatherRefreshWorker() {
                         // Queue the final native GTA target, not the provider WMO
                         // code. The game thread must apply exactly the decision
                         // made from this request's location-specific telemetry.
+                        g_pendingWeatherGeneration.store(fetchGeneration);
                         g_pendingGtaWeather.store(static_cast<int>(mappedWeather));
-                        RTWInfo("Validated preset/device weather queued: mode=%s, preset=%d, GTA target=%d, WMO=%d, precipitation=%.1f mm, cloud=%d%%.",
-                                g_syncMode.load() == 1 ? "LOCATION_PRESET" : "DEVICE",
-                                g_activePreset.load(), mappedWeather, code,
+                        // Recheck after publishing: a preset/mode switch racing
+                        // this store must never let an obsolete target reach the
+                        // game thread.
+                        if (fetchGeneration != g_locationConfigGeneration.load()) {
+                            int expectedTarget = static_cast<int>(mappedWeather);
+                            g_pendingGtaWeather.compare_exchange_strong(expectedTarget, -1);
+                            RTWInfo("Discarded weather target because location changed during queue publication.");
+                        } else {
+                            RTWInfo("Validated preset/device weather queued: mode=%s, preset=%d, GTA target=%d, WMO=%d, precipitation=%.1f mm, cloud=%d%%.",
+                                fetchMode == 1 ? "LOCATION_PRESET" : "DEVICE",
+                                fetchMode == 1 ? fetchPreset : 0, mappedWeather, code,
                                 g_weatherPrecipitationTenths.load() / 10.0,
                                 g_weatherCloudCover.load());
+                        }
                     } else {
                         RTWInfo("Mapped GTA weather unchanged at target %d; no in-game update needed.",
                                 mappedWeather);
@@ -1358,7 +1373,11 @@ DECL_HOOKv(ClockUpdate) {
         // mutable global telemetry that may belong to a later refresh.
         const int mappedWeather = g_pendingGtaWeather.exchange(-1);
         if (mappedWeather >= 0) {
-            if (!g_weatherCommandReady.load()) {
+            const unsigned int queuedGeneration = g_pendingWeatherGeneration.load();
+            if (queuedGeneration != g_locationConfigGeneration.load()) {
+                RTWInfo("Discarded stale queued weather target %d from an old preset/mode generation.",
+                        mappedWeather);
+            } else if (!g_weatherCommandReady.load()) {
                 RTWError("Weather target %d skipped: verified SA Utils native weather command interface is unavailable.",
                          mappedWeather);
             } else {
@@ -1426,8 +1445,16 @@ void QueueCachedWeather(){
   RTWInfo("Cached WMO %d has no supported GTA mapping; cache will not be queued.", cached);
   return;
  }
+ const unsigned int cacheGeneration = g_locationConfigGeneration.load();
  g_lastWeatherCode.store(cached);
+ g_pendingWeatherGeneration.store(cacheGeneration);
  g_pendingGtaWeather.store(static_cast<int>(mapped));
+ if (cacheGeneration != g_locationConfigGeneration.load()) {
+  int expectedTarget = static_cast<int>(mapped);
+  g_pendingGtaWeather.compare_exchange_strong(expectedTarget, -1);
+  RTWInfo("Discarded cached weather target because the active preset/mode changed during queue publication.");
+  return;
+ }
  RTWInfo("Fresh-enough cached weather queued: source=%s, preset=%d, WMO=%d, GTA target=%d, age=%lld minutes.",
          g_syncMode.load()==1?"LOCATION_PRESET":"DEVICE",
          g_syncMode.load()==1?g_activePreset.load():0, cached, mapped, age/60);
