@@ -19,7 +19,7 @@
 #include <thread>
 #include <system_error>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.10, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.11, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -163,11 +163,11 @@ void RTWMLSSaveFile() {
 constexpr const char* kSettings = "Settings";
 uintptr_t g_game = 0;
 std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
-std::atomic<int> g_pendingWeather{-1};
+std::atomic<int> g_pendingGtaWeather{-1};
 std::atomic<int> g_lastClockLogStamp{-1};
 std::atomic<int64_t> g_lastClockErrorLogMs{0};
 std::atomic<int> g_lastWeatherCode{-1};
-std::atomic<int> g_lastGtaWeather{-1};
+std::atomic<int> g_lastWeatherCommandTarget{-1};
 
 std::atomic<int> g_weatherPrecipitationTenths{0};
 std::atomic<int> g_weatherCloudCover{0};
@@ -970,6 +970,11 @@ bool FetchWeatherCode(int& code) {
     const bool coordinatesValid = requestMode == 0
         ? GetDeviceCoordinates(lat, lon)
         : GetPresetCoordinates(requestPreset, lat, lon);
+    if (coordinatesValid) {
+        RTWInfo("Weather request source: mode=%s, preset=%d, coordinates=%.5f, %.5f.",
+                requestMode == 1 ? "LOCATION_PRESET" : "DEVICE",
+                requestMode == 1 ? requestPreset : 0, lat, lon);
+    }
     if (!coordinatesValid) {
         if (requestMode == 0)
             RTWError("Device-mode public-IP geolocation failed or returned invalid coordinates; check internet/provider availability.");
@@ -1190,7 +1195,7 @@ void WeatherRefreshWorker() {
                 const short mappedWeather = ToGtaWeather(
                     code, g_weatherPrecipitationTenths.load() / 10.0,
                     g_weatherCloudCover.load(), g_weatherWindSpeed.load(),
-                    g_lastGtaWeather.load());
+                    g_lastWeatherCommandTarget.load());
                 if (mappedWeather < 0) {
                     RTWError("Refusing unsupported WMO code %d.", code);
                 } else {
@@ -1209,12 +1214,19 @@ void WeatherRefreshWorker() {
                             g_weatherWindSpeed.load());
                         RTWMLSSaveFile();
                     }
-                    if (g_lastGtaWeather.load() != mappedWeather) {
-                        g_pendingWeather.store(code);
-                        RTWInfo("Validated weather update queued (GTA %d, WMO %d).",
-                                mappedWeather, code);
+                    if (g_lastWeatherCommandTarget.load() != mappedWeather) {
+                        // Queue the final native GTA target, not the provider WMO
+                        // code. The game thread must apply exactly the decision
+                        // made from this request's location-specific telemetry.
+                        g_pendingGtaWeather.store(static_cast<int>(mappedWeather));
+                        RTWInfo("Validated preset/device weather queued: mode=%s, preset=%d, GTA target=%d, WMO=%d, precipitation=%.1f mm, cloud=%d%%.",
+                                g_syncMode.load() == 1 ? "LOCATION_PRESET" : "DEVICE",
+                                g_activePreset.load(), mappedWeather, code,
+                                g_weatherPrecipitationTenths.load() / 10.0,
+                                g_weatherCloudCover.load());
                     } else {
-                        RTWInfo("Mapped GTA weather unchanged; no in-game update needed.");
+                        RTWInfo("Mapped GTA weather unchanged at target %d; no in-game update needed.",
+                                mappedWeather);
                     }
                 }
             }
@@ -1341,42 +1353,39 @@ DECL_HOOKv(ClockUpdate) {
     // This keeps this plugin out of graphics pipelines and reduces visible
     // weather flicker when used alongside visual mods.
     if (g_enabled && g_syncWeather) {
-        const int code = g_pendingWeather.exchange(-1);
-        if (code >= 0) {
-            const short mappedWeather = ToGtaWeather(
-                code, g_weatherPrecipitationTenths.load() / 10.0,
-                g_weatherCloudCover.load(), g_weatherWindSpeed.load(),
-                g_lastGtaWeather.load());
-            if (mappedWeather < 0) {
-                RTWError("Weather update skipped: WMO code %d has no verified GTA mapping.", code);
-            } else if (!g_weatherCommandReady.load()) {
-                RTWError("Weather update skipped: verified SA Utils native weather command interface is unavailable.");
+        // The worker/cache path already mapped this exact location's WMO and
+        // telemetry to a native GTA target. Do not map it again here using
+        // mutable global telemetry that may belong to a later refresh.
+        const int mappedWeather = g_pendingGtaWeather.exchange(-1);
+        if (mappedWeather >= 0) {
+            if (!g_weatherCommandReady.load()) {
+                RTWError("Weather target %d skipped: verified SA Utils native weather command interface is unavailable.",
+                         mappedWeather);
             } else {
-                const int previous = g_lastGtaWeather.load();
+                const int previous = g_lastWeatherCommandTarget.load();
                 if (previous != mappedWeather) {
                     if (!sautils || !g_weatherCommandReady.load()) {
-                        RTWError("Native weather transition skipped: SA Utils command interface is unavailable.");
+                        RTWError("Native weather target %d skipped: SA Utils command interface is unavailable.",
+                                 mappedWeather);
                     } else {
-                        // 01B5 is GTA's FORCE_WEATHER opcode. Unlike 01B6
-                        // (FORCE_WEATHER_NOW), it leaves interpolation to
-                        // CWeather::Update and does not jump Old/New weather.
-                        sautils->ScriptCommand(&g_forceWeatherCommand,
-                                               static_cast<int>(mappedWeather));
-                        g_lastGtaWeather.store(mappedWeather);
-                        RTWInfo("Native gradual weather target set: GTA %d (previous plugin target %d, WMO %d).",
-                                mappedWeather, previous, code);
+                        // 01B5 is GTA's FORCE_WEATHER opcode. This submits a
+                        // native weather target; the plugin does not touch any
+                        // rendering, shader, or timecycle-mod files.
+                        sautils->ScriptCommand(&g_forceWeatherCommand, mappedWeather);
+                        g_lastWeatherCommandTarget.store(mappedWeather);
+                        RTWInfo("Native weather command submitted: GTA target=%d (previous plugin command target=%d).",
+                                mappedWeather, previous);
                     }
                 } else {
-                    RTWInfo("Weather unchanged at GTA state %d; duplicate native update skipped.",
+                    RTWInfo("Native weather target %d unchanged; duplicate command skipped.",
                             mappedWeather);
                 }
-
             }
         }
     } else {
         // A later re-enable must not assume the old weather is still active;
         // another mod or the game may have changed it while sync was disabled.
-        g_lastGtaWeather.store(-1);
+        g_lastWeatherCommandTarget.store(-1);
     }
 #endif
 }
@@ -1409,9 +1418,19 @@ void QueueCachedWeather(){
           age >= 0 ? age / 60 : -1LL);
   return;
  }
- g_lastWeatherCode.store(cached);g_pendingWeather.store(cached);
- RTWInfo("Fresh-enough cached WMO %d queued for %s; age %lld minutes.",
-         cached,g_syncMode.load()==1?"active preset":"device location",age/60);
+ const short mapped = ToGtaWeather(
+     cached, g_weatherPrecipitationTenths.load() / 10.0,
+     g_weatherCloudCover.load(), g_weatherWindSpeed.load(),
+     g_lastWeatherCommandTarget.load());
+ if (mapped < 0) {
+  RTWInfo("Cached WMO %d has no supported GTA mapping; cache will not be queued.", cached);
+  return;
+ }
+ g_lastWeatherCode.store(cached);
+ g_pendingGtaWeather.store(static_cast<int>(mapped));
+ RTWInfo("Fresh-enough cached weather queued: source=%s, preset=%d, WMO=%d, GTA target=%d, age=%lld minutes.",
+         g_syncMode.load()==1?"LOCATION_PRESET":"DEVICE",
+         g_syncMode.load()==1?g_activePreset.load():0, cached, mapped, age/60);
 }
 void OnToggleChanged(int oldValue, int newValue, void* data) {
     const auto setting = static_cast<ToggleSetting>(reinterpret_cast<intptr_t>(data));
@@ -1428,8 +1447,8 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
                 RequestWeatherRefresh();
             }
             if (!enabled) {
-                g_pendingWeather.store(-1);
-                g_lastGtaWeather.store(-1);
+                g_pendingGtaWeather.store(-1);
+                g_lastWeatherCommandTarget.store(-1);
             }
             break;
         case ToggleSetting::SyncClock:
@@ -1453,13 +1472,13 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
                 RequestWeatherRefresh();
             }
             if (!g_syncWeather) {
-                g_pendingWeather.store(-1);
-                g_lastGtaWeather.store(-1);
+                g_pendingGtaWeather.store(-1);
+                g_lastWeatherCommandTarget.store(-1);
             }
             break;
         case ToggleSetting::SyncMode: {
-            g_pendingWeather.store(-1);
-            g_lastGtaWeather.store(-1);
+            g_pendingGtaWeather.store(-1);
+            g_lastWeatherCommandTarget.store(-1);
             g_syncMode.store(newValue);
             g_locationConfigGeneration.fetch_add(1);
             if (cfg) {
@@ -1477,8 +1496,8 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             break;
         }
         case ToggleSetting::ActivePreset: {
-            g_pendingWeather.store(-1);
-            g_lastGtaWeather.store(-1);
+            g_pendingGtaWeather.store(-1);
+            g_lastWeatherCommandTarget.store(-1);
             const int preset = newValue + 1;
             g_activePreset.store(preset);
             g_locationConfigGeneration.fetch_add(1);
@@ -1510,8 +1529,8 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
     RTWMLSSaveFile();
 
     if (!g_enabled || !g_syncWeather) {
-        g_pendingWeather.store(-1);
-        g_lastGtaWeather.store(-1);
+        g_pendingGtaWeather.store(-1);
+        g_lastWeatherCommandTarget.store(-1);
     } else if (setting == ToggleSetting::Enable ||
                setting == ToggleSetting::SyncWeather ||
                setting == ToggleSetting::SyncMode ||
