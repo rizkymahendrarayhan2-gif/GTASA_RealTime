@@ -73,7 +73,7 @@ Build revision: adds Device (public-IP approximate geolocation) and Location Pre
 ## Additional reliability features
 - INI validation repairs an unknown SyncMode to DEVICE and an invalid ActivePreset to slot 1. Empty or invalid preset coordinates are reported in the AML log and are not used for location-based synchronization.
 - Startup diagnostics report the active mode, preset, enabled synchronization systems, and active preset coordinate validity.
-- Weather cache loading validates the weather-code range and reports cache age. Current-weather cache is accepted for startup fallback only when no older than 24 hours; preset timezone-offset cache has a separate maximum age of seven days.
+- Weather cache loading validates the weather-code range and reports cache age. Current-weather cache is accepted for startup fallback only when no older than 24 hours. A coordinate-matched preset timezone cache up to seven days old is treated as validated; older matching offsets are used provisionally for immediate startup clock sync and refreshed online in the background to correct DST or timezone-rule changes. Future timestamps, invalid offsets, or coordinate mismatches are rejected.
 
 
 ## Weather intensity mapping
@@ -191,3 +191,11 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - ClockUpdate RVA, native 01B5 weather command, detached AML worker, ARM64 target, and library filename remain unchanged.
 
 - Drizzle mapping is more responsive: WMO 51 uses a 0.05 mm entry / 0.02 mm release threshold, while WMO 53 and 55 map directly to Rainy because they explicitly represent moderate/dense drizzle. This avoids incorrectly downgrading moderate drizzle to Cloudy when Open-Meteo reports a small hourly precipitation amount.
+
+
+## Version 0.18 — immediate preset clock startup
+- Reuses a coordinate-matched saved timezone offset immediately, even when it is older than seven days, instead of making the game clock wait for a network lookup on every later launch.
+- Offsets older than seven days are provisional only. A background lookup still runs and replaces the provisional value when a current provider response is available, covering DST and timezone-rule changes.
+- An offset is never borrowed from a different preset or different coordinates. If a preset has never had a matching timezone cache, the first accurate sync still depends on the first successful timezone lookup; exact location time cannot be derived reliably from coordinates alone without timezone data.
+- The TimeAPI fallback now rejects responses if the active preset or location generation changed while the request was in flight.
+- No artificial startup delay, ClockUpdate RVA change, weather opcode change, render hook, or graphics-pipeline modification was introduced.
