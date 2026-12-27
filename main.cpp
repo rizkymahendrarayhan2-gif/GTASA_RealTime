@@ -2,6 +2,7 @@
 #include <mod/logger.h>
 #include <mod/config.h>
 #include "isautils.h"
+#include "weather_mapping.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -19,7 +20,7 @@
 #include <thread>
 #include <system_error>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.12, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.16, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -250,7 +251,9 @@ bool ValidCoordinates(double lat, double lon) {
 bool GetPresetCoordinates(int preset, double& lat, double& lon);
 void SavePresetWeatherCache(int p,int code,int precip,int cloud,int wind,
                             double latitude,double longitude){
- if(!aml||p<1||p>10||code<0||code>99||!ValidCoordinates(latitude,longitude))return;
+ if(!aml||p<1||p>10||!rtw::IsSupportedWmoCode(code)||
+    precip<0||precip>10000||cloud<0||cloud>100||wind<0||wind>400||
+    !ValidCoordinates(latitude,longitude))return;
  char k[80];
  std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);RTWMLSSetInt(k,code);
  std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);RTWMLSSetInt(k,precip);
@@ -272,10 +275,14 @@ bool LoadPresetWeatherCache(int p,double latitude,double longitude,
  if(!RTWMLSGetInt(k,&cachedLon)||
     cachedLon!=static_cast<int32_t>(std::lround(longitude*100000.0)))return false;
  std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);
- if(!RTWMLSGetInt(k,&v)||v<0||v>99)return false;code=v;
- std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);precip=RTWMLSGetInt(k,&v)?std::max(0,std::min(10000,(int)v)):0;
- std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);cloud=RTWMLSGetInt(k,&v)?std::max(0,std::min(100,(int)v)):50;
- std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);wind=RTWMLSGetInt(k,&v)?std::max(0,std::min(1000,(int)v)):0;
+ if(!RTWMLSGetInt(k,&v)||!rtw::IsSupportedWmoCode(static_cast<int>(v)))return false;
+ code=static_cast<int>(v);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);
+ if(!RTWMLSGetInt(k,&v)||v<0||v>10000)return false;precip=static_cast<int>(v);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);
+ if(!RTWMLSGetInt(k,&v)||v<0||v>100)return false;cloud=static_cast<int>(v);
+ std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);
+ if(!RTWMLSGetInt(k,&v)||v<0||v>400)return false;wind=static_cast<int>(v);
  std::snprintf(k,sizeof(k),"rtw_preset_weather_timestamp_%d",p);
  const bool has=RTWMLSGetInt(k,&ts)&&ts>0;const std::time_t now=std::time(nullptr);
  age=has&&now>=ts?(long long)now-ts:-1;return true;
@@ -619,59 +626,6 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
             preset, seconds);
     return true;
 }
-
-// Map weather data to verified native GTA states. Cloud thresholds use
-// hysteresis against the plugin's previous target to avoid clear/cloudy
-// oscillation when provider telemetry fluctuates around a boundary.
-short ToGtaWeather(int code, double precipitation, double cloudCover,
-                   double windSpeed, int previousTarget) {
-    // GTA only exposes broad native weather profiles. Telemetry refines the
-    // choice, but never fabricates visual rain/wind intensity.
-    const bool wasRainy = previousTarget == 8;
-    const double rainEnterMm = wasRainy ? 0.15 : 0.30;
-    const double rainLeaveMm = wasRainy ? 0.08 : 0.30;
-    (void)windSpeed; // retained for diagnostics; GTA has no wind-intensity preset.
-
-    // Fog.
-    if (code == 45 || code == 48) return 9;
-
-    // Thunderstorms (including hail variants) have no dedicated generic
-    // thunderstorm state in GTA:SA; use its native rainy profile.
-    if (code == 95 || code == 96 || code == 97 || code == 98 || code == 99)
-        return 8;
-
-    // Freezing drizzle/rain and ordinary drizzle.
-    if (code == 56 || code == 57) return 4; // no freezing-rain visual equivalent
-    if (code == 66 || code == 67) return 8;
-    if (code >= 51 && code <= 55) {
-        const bool meaningfulRain = precipitation >= rainEnterMm ||
-            (wasRainy && precipitation >= rainLeaveMm);
-        return meaningfulRain ? 8 : 4;
-    }
-
-    // Rain and rain showers, including all supported intensity levels.
-    if ((code >= 61 && code <= 65) || code == 80 || code == 81 || code == 82)
-        return 8;
-
-    // Snow has no native snow preset; use cloudy as a conservative fallback.
-    if ((code >= 71 && code <= 77) || code == 85 || code == 86)
-        return 4;
-
-    // Clear / mainly clear / partly cloudy: use cloud-cover hysteresis.
-    if (code == 0 || code == 1 || code == 2 || code == 3) {
-        if (code == 3) return 4;
-        const bool wasCloudy = previousTarget == 4;
-        double enterCloudy = code == 0 ? 85.0 : (code == 1 ? 70.0 : 55.0);
-        double leaveCloudy = code == 0 ? 65.0 : (code == 1 ? 50.0 : 35.0);
-        const double threshold = wasCloudy ? leaveCloudy : enterCloudy;
-        // Contradictory precipitation telemetry must not invent rain for a
-        // clear WMO state; cloudy is the conservative native alternative.
-        return cloudCover >= threshold || precipitation >= 0.30 ? 4 : 1;
-    }
-
-    return -1;
-}
-
 
 // Lightweight astronomy calculations. These are informational data and do not
 // modify GTA's timecycle or lighting files.
@@ -1114,10 +1068,9 @@ bool FetchWeatherCode(int& code) {
             FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
         }
     }
-    UpdateAstronomyAndForecast(response, lat, lon);
     code = ReadWeatherCode(response);
-    if (code < 0) {
-        RTWInfo("Open-Meteo downloaded a response but current.weather_code was missing or invalid; trying wttr.in fallback.");
+    if (code < 0 || !rtw::IsSupportedWmoCode(code)) {
+        RTWInfo("Open-Meteo downloaded a response but current.weather_code was missing, invalid, or unsupported; trying wttr.in fallback.");
         if (tryWttrFallback()) return true;
         RTWInfo("Open-Meteo and wttr.in responses were unusable; keeping cached weather.");
         return false;
@@ -1144,6 +1097,7 @@ bool FetchWeatherCode(int& code) {
     }
     RTWInfo("Current weather validated: WMO=%d, precipitation=%.1f mm, cloud=%d%%, wind=%.1f km/h.",
         code, precipitation, static_cast<int>(std::lround(cloudCover)), windSpeed);
+    UpdateAstronomyAndForecast(response, lat, lon);
     g_weatherPrecipitationTenths.store(static_cast<int>(std::lround(precipitation * 10.0)));
     g_weatherCloudCover.store(static_cast<int>(std::lround(cloudCover)));
     g_weatherWindSpeed.store(static_cast<int>(std::lround(windSpeed)));
@@ -1216,7 +1170,7 @@ void WeatherRefreshWorker() {
 
             if (fetchSucceeded && needWeather && g_syncWeather.load()) {
                 g_lastWeatherCode.store(code);
-                const short mappedWeather = ToGtaWeather(
+                const short mappedWeather = rtw::ToGtaWeather(
                     code, g_weatherPrecipitationTenths.load() / 10.0,
                     g_weatherCloudCover.load(), g_weatherWindSpeed.load(),
                     g_lastWeatherCommandTarget.load());
@@ -1428,55 +1382,93 @@ DECL_HOOKv(ClockUpdate) {
 #endif
 }
 
-void QueueCachedWeather(){
- if(!aml||!g_enabled||!g_syncWeather)return;int cached=-1;long long age=-1;
- if(g_syncMode.load()==1){
-  int precip=0,cloud=50,wind=0;double lat=0.0,lon=0.0;
-  if(!GetPresetCoordinates(g_activePreset.load(),lat,lon)||
-     !LoadPresetWeatherCache(g_activePreset.load(),lat,lon,cached,precip,cloud,wind,age)){
-   RTWInfo("No matching weather cache for active preset %d and its current coordinates.",g_activePreset.load());return;}
-  g_weatherPrecipitationTenths.store(precip);g_weatherCloudCover.store(cloud);g_weatherWindSpeed.store(wind);
- }else{
-  int32_t v=-1,ts=0;if(!RTWMLSGetInt("cached_weather_code",&v)||v<0||v>99){RTWInfo("No valid device weather cache.");return;}cached=v;
-  bool has=RTWMLSGetInt("cached_weather_timestamp",&ts);std::time_t now=std::time(nullptr);
-  age=has&&ts>0&&now>=ts?(long long)now-ts:-1;
-  int32_t cachedPrecip=0,cachedCloud=50,cachedWind=0;
-  RTWMLSGetInt("cached_weather_precip_tenths",&cachedPrecip);
-  RTWMLSGetInt("cached_weather_cloud_cover",&cachedCloud);
-  RTWMLSGetInt("cached_weather_wind_speed",&cachedWind);
-  g_weatherPrecipitationTenths.store(std::max(0,std::min(10000,(int)cachedPrecip)));
-  g_weatherCloudCover.store(std::max(0,std::min(100,(int)cachedCloud)));
-  g_weatherWindSpeed.store(std::max(0,std::min(1000,(int)cachedWind)));
- }
- // Cache is a temporary offline fallback, not a substitute for current
- // weather indefinitely. Unknown timestamps are rejected rather than treated
- // as fresh; valid data up to 24 hours old may bridge a slow/offline startup.
- if (age < 0 || age > 24LL * 3600LL) {
-  RTWInfo("Weather cache rejected: timestamp unknown or older than 24 hours (age %lld minutes).",
-          age >= 0 ? age / 60 : -1LL);
-  return;
- }
- const short mapped = ToGtaWeather(
-     cached, g_weatherPrecipitationTenths.load() / 10.0,
-     g_weatherCloudCover.load(), g_weatherWindSpeed.load(),
-     g_lastWeatherCommandTarget.load());
- if (mapped < 0) {
-  RTWInfo("Cached WMO %d has no supported GTA mapping; cache will not be queued.", cached);
-  return;
- }
- const unsigned int cacheGeneration = g_locationConfigGeneration.load();
- g_lastWeatherCode.store(cached);
- g_pendingWeatherGeneration.store(cacheGeneration);
- g_pendingGtaWeather.store(static_cast<int>(mapped));
- if (cacheGeneration != g_locationConfigGeneration.load()) {
-  int expectedTarget = static_cast<int>(mapped);
-  g_pendingGtaWeather.compare_exchange_strong(expectedTarget, -1);
-  RTWInfo("Discarded cached weather target because the active preset/mode changed during queue publication.");
-  return;
- }
- RTWInfo("Fresh-enough cached weather queued: source=%s, preset=%d, WMO=%d, GTA target=%d, age=%lld minutes.",
-         g_syncMode.load()==1?"LOCATION_PRESET":"DEVICE",
-         g_syncMode.load()==1?g_activePreset.load():0, cached, mapped, age/60);
+void QueueCachedWeather() {
+    if (!aml || !g_enabled.load() || !g_syncWeather.load()) return;
+
+    int cachedCode = -1;
+    int cachedPrecipTenths = 0;
+    int cachedCloudCover = 50;
+    int cachedWindSpeed = 0;
+    long long age = -1;
+
+    if (g_syncMode.load() == 1) {
+        double latitude = 0.0, longitude = 0.0;
+        const int preset = g_activePreset.load();
+        if (!GetPresetCoordinates(preset, latitude, longitude) ||
+            !LoadPresetWeatherCache(preset, latitude, longitude,
+                                    cachedCode, cachedPrecipTenths,
+                                    cachedCloudCover, cachedWindSpeed, age)) {
+            RTWInfo("No valid location-matched weather cache for active preset %d.",
+                    preset);
+            return;
+        }
+    } else {
+        int32_t value = -1, timestamp = 0;
+        if (!RTWMLSGetInt("cached_weather_code", &value) ||
+            !rtw::IsSupportedWmoCode(static_cast<int>(value))) {
+            RTWInfo("No valid device weather cache.");
+            return;
+        }
+        cachedCode = static_cast<int>(value);
+        const bool hasTimestamp =
+            RTWMLSGetInt("cached_weather_timestamp", &timestamp);
+        const std::time_t now = std::time(nullptr);
+        age = hasTimestamp && timestamp > 0 && now >= timestamp
+            ? static_cast<long long>(now) - timestamp : -1;
+
+        int32_t cachedPrecip = 0, cachedCloud = 50, cachedWind = 0;
+        // Older cache formats did not persist all telemetry. Keep conservative
+        // defaults for missing fields, but reject values that are present and
+        // outside the validated provider ranges.
+        const bool hasPrecip =
+            RTWMLSGetInt("cached_weather_precip_tenths", &cachedPrecip);
+        const bool hasCloud =
+            RTWMLSGetInt("cached_weather_cloud_cover", &cachedCloud);
+        const bool hasWind =
+            RTWMLSGetInt("cached_weather_wind_speed", &cachedWind);
+        if ((hasPrecip && (cachedPrecip < 0 || cachedPrecip > 10000)) ||
+            (hasCloud && (cachedCloud < 0 || cachedCloud > 100)) ||
+            (hasWind && (cachedWind < 0 || cachedWind > 400))) {
+            RTWError("Device weather cache rejected: telemetry is outside validated ranges.");
+            return;
+        }
+        cachedPrecipTenths = static_cast<int>(cachedPrecip);
+        cachedCloudCover = static_cast<int>(cachedCloud);
+        cachedWindSpeed = static_cast<int>(cachedWind);
+    }
+
+    // Cached values are a local snapshot. Do not write them into shared live
+    // telemetry atomics: the network worker may be updating those concurrently.
+    if (age < 0 || age > 24LL * 3600LL) {
+        RTWInfo("Weather cache rejected: timestamp unknown, in the future, or older than 24 hours (age %lld minutes).",
+                age >= 0 ? age / 60 : -1LL);
+        return;
+    }
+
+    const short mapped = rtw::ToGtaWeather(
+        cachedCode, cachedPrecipTenths / 10.0, cachedCloudCover,
+        cachedWindSpeed, g_lastWeatherCommandTarget.load());
+    if (mapped < 0) {
+        RTWInfo("Cached WMO %d has no supported GTA mapping; cache will not be queued.",
+                cachedCode);
+        return;
+    }
+
+    const unsigned int cacheGeneration = g_locationConfigGeneration.load();
+    g_lastWeatherCode.store(cachedCode);
+    g_pendingWeatherGeneration.store(cacheGeneration);
+    g_pendingGtaWeather.store(static_cast<int>(mapped));
+    if (cacheGeneration != g_locationConfigGeneration.load()) {
+        int expectedTarget = static_cast<int>(mapped);
+        g_pendingGtaWeather.compare_exchange_strong(expectedTarget, -1);
+        RTWInfo("Discarded cached weather target because the active preset/mode changed during queue publication.");
+        return;
+    }
+
+    RTWInfo("Fresh-enough cached weather queued: source=%s, preset=%d, WMO=%d, GTA target=%d, age=%lld minutes.",
+            g_syncMode.load() == 1 ? "LOCATION_PRESET" : "DEVICE",
+            g_syncMode.load() == 1 ? g_activePreset.load() : 0,
+            cachedCode, mapped, age / 60);
 }
 void OnToggleChanged(int oldValue, int newValue, void* data) {
     const auto setting = static_cast<ToggleSetting>(reinterpret_cast<intptr_t>(data));

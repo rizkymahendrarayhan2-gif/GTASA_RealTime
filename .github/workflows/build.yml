@@ -45,6 +45,12 @@ jobs:
           test -f include/mod/logger.h
           test -f include/mod/config.h
 
+      - name: Test weather mapping on host
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -Wall -Wextra -Werror -I. tests/weather_mapping_test.cpp -o /tmp/weather_mapping_test
+          /tmp/weather_mapping_test
+
       - name: Build ARM64 shared library
         run: |
           ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk

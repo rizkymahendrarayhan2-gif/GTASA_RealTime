@@ -169,3 +169,14 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Retains the last known-good cache with a 24-hour maximum age, bounded retry/backoff, and generation checks for mode/preset changes. A failed or invalid live response does not overwrite the valid cache.
 - Native GTA weather remains broad-profile mapping through opcode 01B5 (FORCE_WEATHER); GTA's own interpolation remains responsible for transitions. No render hooks, shader edits, timecycle file changes, or SkyGfx integration were added.
 - Build verification does not establish in-game runtime behavior; test on the exact GTA:SA Android 2.10 ARM64 installation is still required.
+
+
+## Version 0.16 — stability, validation, and compatibility audit
+- Extracts WMO-to-native-weather mapping into a standalone, deterministic header with host-side unit tests. CI checks every supported weather family, drizzle entry/release thresholds, cloud hysteresis, unsupported WMO rejection, and invalid telemetry before building the Android library.
+- Rejects unsupported current WMO values before they can be cached or used to choose an in-game weather target. Unknown codes never silently become clear weather.
+- Validates cached preset precipitation, cloud cover, and wind values instead of silently clamping corrupted cache values. Cache timestamps that are missing, in the future, or older than 24 hours are rejected.
+- Uses a local cache snapshot when mapping startup fallback weather. Cache restoration no longer writes into shared live telemetry atomics while the network worker may be updating them, preventing mixed telemetry from influencing a weather decision.
+- Runs auxiliary forecast/astronomy cache updates only after the current WMO and current telemetry have passed validation.
+- Keeps the game integration limited to the existing verified GTA SA 2.10 ARM64 clock hook and native 01B5 weather command on the game thread. No render hooks, shader edits, timecycle modifications, or graphics-mod-specific integration are introduced.
+- The AML SDK documents its unload callback as not guaranteed. Therefore the network worker remains process-lifetime/detached; this release does not claim safe hot-unload. Users should restart the game to unload/update the plugin.
+- Build compatibility checks are still limited to the exact supported GTA SA Android 2.10 ARM64 binary and pinned AML/SA Utils interfaces. No universal compatibility guarantee is possible for plugins that independently hook ClockUpdate or force native weather.
