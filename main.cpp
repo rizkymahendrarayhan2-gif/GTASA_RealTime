@@ -189,6 +189,9 @@ std::atomic<unsigned int> g_locationConfigGeneration{0};
 std::atomic<unsigned int> g_syncControlGeneration{0};
 std::atomic<int> g_presetUtcOffset{0};
 std::atomic<bool> g_presetTimezoneReady{false};
+// A stale coordinate-matched offset may drive the first clock update while
+// the worker refreshes it. It must not suppress the online refresh.
+std::atomic<bool> g_presetTimezoneRefreshNeeded{false};
 std::atomic<unsigned int> g_presetTimezoneGeneration{0};
 std::atomic<int> g_presetTimezonePreset{0};
 ISAUtils* sautils = nullptr;
@@ -363,41 +366,59 @@ bool IsPresetTimezoneReadyForCurrentLocation() {
 }
 
 bool RestorePresetTimezone(int preset) {
+    g_presetTimezoneReady.store(false);
+    g_presetTimezoneRefreshNeeded.store(false);
     if (!aml || preset < 1 || preset > 10) return false;
+
+    double currentLat = 0.0, currentLon = 0.0;
+    if (!GetPresetCoordinates(preset, currentLat, currentLon)) {
+        RTWInfo("Preset %d has no valid coordinates; timezone cache cannot be used.", preset);
+        return false;
+    }
+
     char offsetKey[64], timestampKey[64], latitudeKey[64], longitudeKey[64];
     std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
     std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
     std::snprintf(latitudeKey, sizeof(latitudeKey), "rtw_preset_timezone_lat_e5_%d", preset);
     std::snprintf(longitudeKey, sizeof(longitudeKey), "rtw_preset_timezone_lon_e5_%d", preset);
     int32_t offset = 0, timestamp = 0, cachedLatE5 = 0, cachedLonE5 = 0;
-    double currentLat = 0.0, currentLon = 0.0;
-    if (!GetPresetCoordinates(preset, currentLat, currentLon) ||
-        !RTWMLSGetInt(offsetKey, &offset) ||
+    if (!RTWMLSGetInt(offsetKey, &offset) ||
         !RTWMLSGetInt(timestampKey, &timestamp) ||
         !RTWMLSGetInt(latitudeKey, &cachedLatE5) ||
         !RTWMLSGetInt(longitudeKey, &cachedLonE5) ||
         offset < -43200 || offset > 50400 || timestamp <= 0 ||
         cachedLatE5 != static_cast<int32_t>(std::lround(currentLat * 100000.0)) ||
         cachedLonE5 != static_cast<int32_t>(std::lround(currentLon * 100000.0))) {
-        g_presetTimezoneReady.store(false);
-        RTWInfo("Preset %d timezone cache does not match its current coordinates; online lookup is required.", preset);
+        g_presetTimezoneRefreshNeeded.store(true);
+        RTWInfo("Preset %d has no coordinate-matched timezone cache; online lookup is required.", preset);
         return false;
     }
+
     const std::time_t now = std::time(nullptr);
-    if (now < timestamp || static_cast<long long>(now) - timestamp > 7LL * 86400LL) {
-        g_presetTimezoneReady.store(false);
-        RTWInfo("Preset %d timezone cache is missing or older than 7 days.", preset);
+    if (now < timestamp) {
+        g_presetTimezoneRefreshNeeded.store(true);
+        RTWInfo("Preset %d timezone cache timestamp is in the future; online lookup is required.", preset);
         return false;
     }
+    const long long ageSeconds = static_cast<long long>(now) - timestamp;
+    // Up to seven days is authoritative. Older matching data is provisional:
+    // use it immediately, but always refresh to correct possible DST changes.
+    if (ageSeconds > 365LL * 86400LL) {
+        g_presetTimezoneRefreshNeeded.store(true);
+        RTWInfo("Preset %d timezone cache is older than 365 days; refusing provisional use.", preset);
+        return false;
+    }
+
     g_presetUtcOffset.store(offset);
     g_presetTimezonePreset.store(preset);
     g_presetTimezoneGeneration.store(g_locationConfigGeneration.load());
     g_presetTimezoneReady.store(true);
-    RTWInfo("Preset %d timezone restored from cache (UTC offset %d seconds).",
-                 preset, offset);
+    const bool stale = ageSeconds > 7LL * 86400LL;
+    g_presetTimezoneRefreshNeeded.store(stale);
+    RTWInfo("Preset %d timezone restored from %s cache (UTC offset %d seconds, age %lld days).",
+            preset, stale ? "provisional" : "validated", offset, ageSeconds / 86400LL);
     return true;
 }
-
 bool GetDeviceCoordinates(double& lat, double& lon) {
     if (!aml) return false;
     auto parseCoordinates = [&](const char* response, const char* latKey,
@@ -547,6 +568,7 @@ void SavePresetTimezoneOffset(int preset, int seconds,
     g_presetTimezonePreset.store(preset);
     g_presetTimezoneGeneration.store(requestGeneration);
     g_presetTimezoneReady.store(true);
+    g_presetTimezoneRefreshNeeded.store(false);
     RTWInfo("Active preset %d timezone offset activated (%d seconds).", preset, seconds);
 }
 
@@ -593,6 +615,11 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
         RTWInfo("Timezone fallback provider (TimeAPI.io) is unavailable.");
         return false;
     }
+    if (requestGeneration != g_locationConfigGeneration.load() ||
+        g_syncMode.load() != 1 || g_activePreset.load() != preset) {
+        RTWInfo("Discarding TimeAPI timezone response for an outdated preset.");
+        return false;
+    }
     double offsetValue = 0.0;
     bool found = ReadJsonDouble(response, "currentUtcOffsetSeconds", offsetValue) ||
                  ReadJsonDouble(response, "utcOffsetSeconds", offsetValue) ||
@@ -622,6 +649,7 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
     }
     const int seconds = static_cast<int>(offsetValue);
     SavePresetTimezoneOffset(preset, seconds, requestGeneration, lat, lon);
+    if (!IsPresetTimezoneReadyForCurrentLocation()) return false;
     RTWInfo("Preset %d timezone obtained from TimeAPI.io (UTC offset %d seconds).",
             preset, seconds);
     return true;
@@ -929,7 +957,8 @@ bool FetchWeatherCode(int& code) {
     // small response is validated; weather networking must not be a
     // prerequisite for the first clock correction.
     if (requestMode == 1 && g_syncClock.load() &&
-        !IsPresetTimezoneReadyForCurrentLocation()) {
+        (!IsPresetTimezoneReadyForCurrentLocation() ||
+         g_presetTimezoneRefreshNeeded.load())) {
         RTWInfo("Prioritizing timezone lookup for active preset %d before weather refresh.",
                 requestPreset);
         if (!FetchOpenMeteoTimezoneOnly(requestPreset, lat, lon, requestGeneration)) {
@@ -1113,7 +1142,9 @@ void WeatherRefreshWorker() {
 
         const bool needWeather = g_syncWeather.load();
         const bool needPresetTimezone = g_syncMode.load() == 1 &&
-            g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation();
+            g_syncClock.load() &&
+            (!IsPresetTimezoneReadyForCurrentLocation() ||
+             g_presetTimezoneRefreshNeeded.load());
         bool attemptedFetch = false;
         bool fetchSucceeded = false;
 
@@ -1202,7 +1233,8 @@ void WeatherRefreshWorker() {
 
         const bool presetTimezoneStillMissing =
             g_syncMode.load() == 1 && g_syncClock.load() &&
-            !IsPresetTimezoneReadyForCurrentLocation();
+            (!IsPresetTimezoneReadyForCurrentLocation() ||
+             g_presetTimezoneRefreshNeeded.load());
 
         int delaySeconds = intervalMinutes * 60;
         if (attemptedFetch && (!fetchSucceeded || presetTimezoneStillMissing)) {
@@ -1216,7 +1248,7 @@ void WeatherRefreshWorker() {
             delaySeconds = std::max(30, baseDelay +
                 (baseDelay * jitterPercent(jitter)) / 100);
             if (presetTimezoneStillMissing && fetchSucceeded) {
-                RTWInfo("Weather fetched but timezone is still unavailable; retry in about %d seconds.",
+                RTWInfo("Weather fetched but preset timezone is missing or provisional; refresh retry in about %d seconds.",
                         delaySeconds);
             } else {
                 RTWInfo("Sync request failed; adaptive retry %d scheduled in about %d seconds.",
