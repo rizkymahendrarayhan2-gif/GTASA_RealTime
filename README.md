@@ -151,3 +151,11 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Hook coexistence with arbitrary plugins cannot be guaranteed: another plugin may hook ClockUpdate, change the game clock, or issue competing weather commands. This release avoids adding more game/rendering hooks but does not claim universal conflict prevention.
 - Hysteresis state uses RealTime World's last requested native weather target; it cannot detect an independent weather override performed later by another plugin.
 - Build/ELF/export checks do not replace runtime testing on the exact installed GTA:SA Android 2.10 ARM64 APK, with and without the user's graphics-mod stack.
+
+
+## Version 0.11 weather handoff reliability
+- Weather is mapped to its final native GTA weather target once, using the telemetry from the same validated provider response or location-matched cache. The game-thread hook now consumes that target directly instead of re-mapping a WMO code against mutable shared telemetry.
+- Startup/cache and live-fetch diagnostics identify the source mode, active preset, coordinates, WMO code, and mapped GTA target. This makes it possible to distinguish preset weather from Device-mode weather in logs.
+- The native weather command log now states that the command was submitted; it does not claim the game confirmed the visible weather change because SA Utils' ScriptCommand return is documented only as a possibly returned script value, not an execution-success status.
+- No rendering hooks, shader edits, timecycle file edits, or SkyGfx-specific dependencies were added. Weather and clock synchronization remain separate from graphics rendering.
+- Build verification does not establish runtime behavior on a particular device or compatibility with every third-party weather/timecycle plugin.
