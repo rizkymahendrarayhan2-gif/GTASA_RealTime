@@ -17,11 +17,14 @@ int main() {
     for (int code : {61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 97, 98, 99})
         assert(ToGtaWeather(code, 0, 100, 0, 1) == 8);
 
-    // Drizzle entry and release thresholds.
-    assert(ToGtaWeather(51, 0.29, 100, 0, 4) == 4);
-    assert(ToGtaWeather(51, 0.30, 100, 0, 4) == 8);
-    assert(ToGtaWeather(53, 0.07, 100, 0, 8) == 4);
-    assert(ToGtaWeather(55, 0.08, 100, 0, 8) == 8);
+    // Light drizzle uses a low hysteresis threshold; moderate/dense
+    // drizzle is treated as rainy even when the measured amount is tiny.
+    assert(ToGtaWeather(51, 0.04, 100, 0, 4) == 4);
+    assert(ToGtaWeather(51, 0.05, 100, 0, 4) == 8);
+    assert(ToGtaWeather(51, 0.02, 100, 0, 8) == 8);
+    assert(ToGtaWeather(51, 0.01, 100, 0, 8) == 4);
+    assert(ToGtaWeather(53, 0.10, 100, 0, 4) == 8);
+    assert(ToGtaWeather(55, 0.00, 100, 0, 4) == 8);
 
     // Partly-cloudy hysteresis.
     assert(ToGtaWeather(2, 0, 54, 0, 1) == 1);
