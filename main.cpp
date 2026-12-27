@@ -20,7 +20,7 @@
 #include <thread>
 #include <system_error>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.17, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.18, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -401,13 +401,10 @@ bool RestorePresetTimezone(int preset) {
         return false;
     }
     const long long ageSeconds = static_cast<long long>(now) - timestamp;
-    // Up to seven days is authoritative. Older matching data is provisional:
-    // use it immediately, but always refresh to correct possible DST changes.
-    if (ageSeconds > 365LL * 86400LL) {
-        g_presetTimezoneRefreshNeeded.store(true);
-        RTWInfo("Preset %d timezone cache is older than 365 days; refusing provisional use.", preset);
-        return false;
-    }
+    // Seven days remains the authoritative-cache window. Any older matching
+    // cache is provisional: use it immediately, but refresh online to correct
+    // possible DST or timezone-rule changes. A matching old offset is better
+    // than forcing every launch to wait for the first successful lookup.
 
     g_presetUtcOffset.store(offset);
     g_presetTimezonePreset.store(preset);
