@@ -3,7 +3,7 @@
 ARM64 AML plugin source for GTA:SA Android 2.10.
 
 ## Features
-- Synchronizes the GTA clock to Android's local device time on every clock-update hook, correcting scripted time overrides such as Wanted/Busted respawns on the next game clock update.
+- Synchronizes the GTA clock as soon as the verified startup path can safely call the game clock setter, then reasserts it on every ClockUpdate hook. Device mode uses Android local time. In Location Preset mode, a matching cached/API timezone takes priority; until it is ready (including first launch or an empty preset), Android local time is used as a temporary fallback so the clock is not left unsynchronized. Once the preset timezone becomes available, the game-thread clock updates switch to it automatically. Scripted time overrides are corrected on the next game clock update.
 - Registers a `RealTime World` settings tab through SA Utils. The exact menu entry point depends on the installed SA Utils build and is not hardcoded by this plugin.
 - Provides persistent `Enable`, `Sync Time`, and `Sync Weather` ON/OFF toggles (all default to ON).
 - Fetches current weather from Open-Meteo and maps it to GTA:SA weather.
@@ -23,7 +23,7 @@ The settings tab provides:
 
 Device mode uses Android local time and estimates the weather location from the public IP address using ipapi.co. This is a permission-free approximation; mobile carrier routing, VPNs, and proxies can report a different city or region than the phone's actual position. It is not GPS.
 
-Location Preset mode uses the selected preset's coordinates for weather and Open-Meteo's returned UTC offset for local clock time. Configure the plugin INI like this (the remaining preset sections follow the same pattern):
+Location Preset mode uses the selected preset's coordinates for weather and Open-Meteo's returned UTC offset for local clock time. If the selected preset is empty or its timezone is not available yet, clock sync temporarily falls back to Android local time; this does not change the selected mode or preset. Once a valid preset offset is restored or fetched, subsequent game-thread clock updates use that offset. Weather still requires valid preset coordinates. Configure the plugin INI like this (the remaining preset sections follow the same pattern):
 ```ini
 [Settings]
 SyncMode = DEVICE
@@ -94,7 +94,7 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Invalid or non-numeric `wttr.in` fallback weather codes are rejected instead of being interpreted as clear weather.
 - Logger initialization checks that the AML logger interface is available before setting its tag.
 - Standard algorithm utilities are included explicitly rather than relying on transitive SDK includes.
-- Location Preset mode now restores each preset's last successful UTC offset from AML persistent storage while offline. Offsets are stored separately per preset and accepted for up to seven days; older entries are rejected to avoid silently using stale timezone/DST data.
+- Location Preset mode restores each preset's last successful UTC offset from AML persistent storage while offline. Offsets are stored separately per preset and accepted as authoritative for up to seven days; older coordinate-matched entries are used provisionally for startup and refreshed online to account for possible timezone/DST rule changes.
 - Weather requests capture the selected mode and preset before network access. Responses are discarded if the user changes location mode or preset while a request is in flight, preventing weather or timezone data from one location being applied to another.
 - Disabling the plugin or weather synchronization clears queued weather updates so an old result cannot be applied after synchronization is disabled.
 
@@ -199,3 +199,11 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - An offset is never borrowed from a different preset or different coordinates. If a preset has never had a matching timezone cache, the first accurate sync still depends on the first successful timezone lookup; exact location time cannot be derived reliably from coordinates alone without timezone data.
 - The TimeAPI fallback now rejects responses if the active preset or location generation changed while the request was in flight.
 - No artificial startup delay, ClockUpdate RVA change, weather opcode change, render hook, or graphics-pipeline modification was introduced.
+
+
+## v0.19 early clock fallback
+- The startup clock sync now has a device-local-time fallback in Location Preset mode when the active preset has no matching timezone cache yet, including a first install or an empty preset.
+- The fallback does not rewrite SyncMode, ActivePreset, or preset coordinates. A valid selected-preset offset automatically takes priority as soon as it becomes available.
+- The existing verified ClockUpdate hook remains the recurring game-thread synchronization path. No speculative Main Menu/render hook or background-thread game-function call was added.
+- Device mode continues to use Android local time directly. Location Preset weather still requires valid coordinates; an empty preset is not treated as a weather location.
+- Main Menu timing still depends on when AML's OnAllModsLoaded callback and the game's verified clock path execute on the target installation. The build cannot prove the exact menu frame timing without device runtime testing.
