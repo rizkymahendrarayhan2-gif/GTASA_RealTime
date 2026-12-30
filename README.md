@@ -207,3 +207,11 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - The existing verified ClockUpdate hook remains the recurring game-thread synchronization path. No speculative Main Menu/render hook or background-thread game-function call was added.
 - Device mode continues to use Android local time directly. Location Preset weather still requires valid coordinates; an empty preset is not treated as a weather location.
 - Main Menu timing still depends on when AML's OnAllModsLoaded callback and the game's verified clock path execute on the target installation. The build cannot prove the exact menu frame timing without device runtime testing.
+
+
+## Version 0.19.1 — timezone API diagnostics and patch audit
+- Adds explicit timezone lookup lifecycle logs for Open-Meteo and TimeAPI.io: request started, transport failure, invalid/missing offset, successful validated offset, cache write submission, and whether the result became active for the currently selected preset.
+- Prevents the Open-Meteo timezone-only path from logging a successful acquisition when a response was received but could not be activated because the active preset or location generation changed.
+- Keeps the existing first-run behavior: a preset with no valid timezone cache temporarily uses Android device-local time; once a validated preset offset is obtained, ClockUpdate switches to that preset offset. Empty presets do not block clock fallback and are not treated as valid weather locations.
+- Keeps the fixed GTA SA 2.10 ARM64 ClockUpdate RVA, native weather opcode 01B5, worker-thread boundary, and library filename unchanged.
+- This patch improves diagnostics and stale-response reporting; it does not add a new Main Menu hook or guarantee a specific menu-frame synchronization time. Build checks are not a substitute for device runtime testing.
