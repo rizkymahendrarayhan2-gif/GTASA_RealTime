@@ -20,7 +20,7 @@
 #include <thread>
 #include <system_error>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.18, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -861,12 +861,18 @@ bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
     const std::time_t now = std::time(nullptr);
     std::tm local{};
     if (now == static_cast<std::time_t>(-1)) return false;
-    if (g_syncMode.load() == 1) {
-        if (!IsPresetTimezoneReadyForCurrentLocation()) return false;
+    if (g_syncMode.load() == 1 && IsPresetTimezoneReadyForCurrentLocation()) {
+        // A validated or provisional coordinate-matched preset offset takes
+        // priority. The game thread performs the actual clock write.
         const std::time_t presetLocal = now + g_presetUtcOffset.load();
         if (!gmtime_r(&presetLocal, &local)) return false;
-    } else if (!localtime_r(&now, &local)) {
-        return false;
+    } else {
+        // First launch, empty preset, or unavailable timezone API: do not leave
+        // the GTA clock frozen at its default. Use Android's already-configured
+        // local timezone as a temporary clock source. In Preset Mode this is
+        // only a fallback; as soon as the selected preset offset is ready,
+        // subsequent game-thread updates switch to that preset automatically.
+        if (!localtime_r(&now, &local)) return false;
     }
     if (local.tm_hour < 0 || local.tm_hour > 23 ||
         local.tm_min < 0 || local.tm_min > 59 ||
@@ -901,6 +907,16 @@ bool SyncClock() {
         return false;
     }
     g_lastClockErrorLogMs.store(0);
+    if (g_syncMode.load() == 1 &&
+        !IsPresetTimezoneReadyForCurrentLocation()) {
+        static std::atomic<bool> fallbackLogged{false};
+        if (!fallbackLogged.exchange(true))
+            RTWInfo("Preset timezone is not ready; initial clock sync is using Android device time until the preset offset becomes available.");
+    } else {
+        static std::atomic<bool> presetSourceLogged{false};
+        if (g_syncMode.load() == 1 && !presetSourceLogged.exchange(true))
+            RTWInfo("Preset timezone is ready; clock sync is using the active preset offset.");
+    }
 
     // GTA scripts can overwrite the hour during Wanted/Busted respawn flows
     // without changing the real minute. Re-assert the device clock on EVERY
