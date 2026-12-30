@@ -20,7 +20,7 @@
 #include <thread>
 #include <system_error>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19.1, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -551,6 +551,8 @@ void SavePresetTimezoneOffset(int preset, int seconds,
     RTWMLSSetInt(latitudeKey, static_cast<int32_t>(std::lround(latitude * 100000.0)));
     RTWMLSSetInt(longitudeKey, static_cast<int32_t>(std::lround(longitude * 100000.0)));
     RTWMLSSaveFile();
+    RTWInfo("Preset %d timezone cache write submitted to AML storage (UTC offset %d seconds).",
+            preset, seconds);
 
     const bool stillCurrent =
         requestGeneration == g_locationConfigGeneration.load() &&
@@ -577,8 +579,11 @@ bool FetchOpenMeteoTimezoneOnly(int preset, double lat, double lon,
     std::snprintf(url, sizeof(url),
         "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=temperature_2m&timezone=auto",
         lat, lon);
+    RTWInfo("Timezone API request started: provider=Open-Meteo, preset=%d, coordinates=%.5f, %.5f.",
+            preset, lat, lon);
     if (!aml->DownloadFileToData(url, response, sizeof(response))) {
-        RTWInfo("Open-Meteo timezone-only request failed for preset %d.", preset);
+        RTWError("Timezone API FAILED: provider=Open-Meteo, preset=%d (download/transport failure).",
+                 preset);
         return false;
     }
     if (requestGeneration != g_locationConfigGeneration.load() ||
@@ -590,14 +595,20 @@ bool FetchOpenMeteoTimezoneOnly(int preset, double lat, double lon,
     if (!ReadJsonDouble(response, "utc_offset_seconds", offsetValue) ||
         !std::isfinite(offsetValue) || offsetValue < -43200.0 ||
         offsetValue > 50400.0) {
-        RTWInfo("Open-Meteo timezone-only response has no valid UTC offset.");
+        RTWError("Timezone API INVALID: provider=Open-Meteo, preset=%d (missing, malformed, or out-of-range utc_offset_seconds).",
+                 preset);
         return false;
     }
-    SavePresetTimezoneOffset(preset, static_cast<int>(offsetValue),
-                             requestGeneration, lat, lon);
-    RTWInfo("Preset %d timezone obtained from Open-Meteo timezone-only fallback (UTC offset %d seconds).",
-            preset, static_cast<int>(offsetValue));
-    return IsPresetTimezoneReadyForCurrentLocation();
+    const int seconds = static_cast<int>(offsetValue);
+    SavePresetTimezoneOffset(preset, seconds, requestGeneration, lat, lon);
+    if (!IsPresetTimezoneReadyForCurrentLocation()) {
+        RTWInfo("Timezone API response received for preset %d but was not activated because the selected location changed.",
+                preset);
+        return false;
+    }
+    RTWInfo("Timezone API SUCCESS: provider=Open-Meteo, preset=%d, UTC offset=%+d seconds; preset cache updated.",
+            preset, seconds);
+    return true;
 }
 
 bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
@@ -608,8 +619,11 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
     std::snprintf(url, sizeof(url),
         "https://timeapi.io/api/Time/current/coordinate?latitude=%.5f&longitude=%.5f",
         lat, lon);
+    RTWInfo("Timezone API request started: provider=TimeAPI.io, preset=%d, coordinates=%.5f, %.5f.",
+            preset, lat, lon);
     if (!aml->DownloadFileToData(url, response, sizeof(response))) {
-        RTWInfo("Timezone fallback provider (TimeAPI.io) is unavailable.");
+        RTWError("Timezone API FAILED: provider=TimeAPI.io, preset=%d (download/transport failure).",
+                 preset);
         return false;
     }
     if (requestGeneration != g_locationConfigGeneration.load() ||
@@ -641,13 +655,18 @@ bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
     }
     if (!found || !std::isfinite(offsetValue) ||
         offsetValue < -43200.0 || offsetValue > 50400.0) {
-        RTWInfo("Timezone fallback returned no valid UTC offset.");
+        RTWError("Timezone API INVALID: provider=TimeAPI.io, preset=%d (missing, malformed, or out-of-range UTC offset).",
+                 preset);
         return false;
     }
     const int seconds = static_cast<int>(offsetValue);
     SavePresetTimezoneOffset(preset, seconds, requestGeneration, lat, lon);
-    if (!IsPresetTimezoneReadyForCurrentLocation()) return false;
-    RTWInfo("Preset %d timezone obtained from TimeAPI.io (UTC offset %d seconds).",
+    if (!IsPresetTimezoneReadyForCurrentLocation()) {
+        RTWInfo("Timezone API response received for preset %d but was not activated because the selected location changed.",
+                preset);
+        return false;
+    }
+    RTWInfo("Timezone API SUCCESS: provider=TimeAPI.io, preset=%d, UTC offset=%+d seconds; preset cache updated.",
             preset, seconds);
     return true;
 }
@@ -943,7 +962,7 @@ bool SyncClock() {
 bool FetchWeatherCode(int& code) {
 #if defined(AML64)
     if (!aml || !aml->IsFileDownloadsEnabled()) {
-        RTWInfo("Network sync skipped: AML ModLoaderCore has disabled file downloads.");
+        RTWError("Network sync skipped: AML file downloads are disabled; a fresh preset timezone API lookup cannot run.");
         return false;
     }
     const unsigned int requestGeneration = g_locationConfigGeneration.load();
