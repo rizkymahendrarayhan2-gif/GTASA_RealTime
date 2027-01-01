@@ -95,7 +95,7 @@ bool TryInitFileLogAt(const char* base, const char* label, bool writeEnabled) {
         "==================================================\n"
         "RealTime World - Session Started\n"
         "Date       : %s\nDay        : %s\nTime       : %s (24-hour, device local)\n"
-        "Log source : %s\n\n"
+        "Log source : %s\n"
         "==================================================\n\n",
         date, day, clock, label);
     std::fclose(f);
