@@ -21,7 +21,7 @@
 #include <thread>
 #include <system_error>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19.4, Rayy)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19.5, Rayy)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -1205,7 +1205,31 @@ void QueueCachedWeather() {
             cachedCode, mapped, age / 60);
 }
 void OnToggleChanged(int oldValue, int newValue, void* data) {
+    (void)oldValue;
     const auto setting = static_cast<ToggleSetting>(reinterpret_cast<intptr_t>(data));
+
+    // SA Utils callbacks are expected to return values within the ranges
+    // registered by AddClickableItem. Reject unexpected values rather than
+    // allowing an invalid mode/preset to poison worker state or cache keys.
+    if ((setting == ToggleSetting::Enable ||
+         setting == ToggleSetting::SyncClock ||
+         setting == ToggleSetting::SyncWeather) &&
+        newValue != 0 && newValue != 1) {
+        RTWError("Rejected invalid toggle callback value %d for setting %d.",
+                 newValue, static_cast<int>(setting));
+        return;
+    }
+    if (setting == ToggleSetting::SyncMode && newValue != 0 && newValue != 1) {
+        RTWError("Rejected invalid SyncMode callback value %d; expected 0 or 1.",
+                 newValue);
+        return;
+    }
+    if (setting == ToggleSetting::ActivePreset && (newValue < 0 || newValue > 9)) {
+        RTWError("Rejected invalid ActivePreset callback index %d; expected 0..9.",
+                 newValue);
+        return;
+    }
+
     const bool enabled = (newValue != 0);
 
     switch (setting) {
