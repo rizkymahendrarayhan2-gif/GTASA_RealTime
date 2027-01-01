@@ -958,13 +958,6 @@ void WeatherRefreshWorker() {
                     // per-frame game hook. Preset cache is saved by the fetch
                     // path with its own coordinate identity.
                     if (fetchMode == 0) {
-                        RTWMLSSetInt("cached_weather_code", code);
-                        RTWMLSSetInt("cached_weather_timestamp",
-                            static_cast<int32_t>(std::time(nullptr)));
-                        RTWMLSSetInt("cached_weather_precip_tenths",
-                            g_weatherPrecipitationTenths.load());
-                        RTWMLSSetInt("cached_weather_cloud_cover",
-                            g_weatherCloudCover.load());
                         const char* cacheKeys[] = {
                             "cached_weather_code", "cached_weather_timestamp",
                             "cached_weather_precip_tenths", "cached_weather_cloud_cover",
@@ -1114,6 +1107,7 @@ void QueueCachedWeather() {
     if (!aml || !g_enabled.load() || !g_syncWeather.load()) return;
     int cachedCode = -1, cachedPrecipTenths = 0, cachedCloudCover = 50, cachedWindSpeed = 0;
     long long age = -1;
+
     if (g_syncMode.load() == 1) {
         double latitude = 0.0, longitude = 0.0;
         const int preset = g_activePreset.load();
@@ -1127,37 +1121,64 @@ void QueueCachedWeather() {
         const char* keys[] = {
             "cached_weather_code", "cached_weather_timestamp",
             "cached_weather_precip_tenths", "cached_weather_cloud_cover",
-            "cached_weather_wind_speed", "cached_weather_lat_e5", "cached_weather_lon_e5"
+            "cached_weather_wind_speed"
         };
-        int32_t values[7]{};
-        if (!RTWMLSGetInts(keys, values, 7)) {
-            RTWInfo("No complete location-tagged device weather cache is available.");
+        int32_t values[5]{};
+        if (!RTWMLSGetInts(keys, values, 5)) {
+            RTWInfo("No complete Device-mode weather cache is available.");
             return;
         }
-        const char* geoKeys[] = {
-            "rtw_device_lat_e5", "rtw_device_lon_e5", "rtw_device_coordinates_timestamp"
-        };
-        int32_t geo[3]{};
-        if (!RTWMLSGetInts(geoKeys, geo, 3) || values[5] != geo[0] || values[6] != geo[1]) {
-            RTWInfo("Device weather cache rejected: cached weather and device coordinates do not match.");
+
+        int32_t weatherLat = 0, weatherLon = 0;
+        const bool hasWeatherLat = RTWMLSGetInt("cached_weather_lat_e5", &weatherLat);
+        const bool hasWeatherLon = RTWMLSGetInt("cached_weather_lon_e5", &weatherLon);
+        if (hasWeatherLat != hasWeatherLon) {
+            RTWInfo("Device weather cache rejected: only one coordinate tag is present.");
             return;
         }
+        if (hasWeatherLat) {
+            const char* geoKeys[] = {
+                "rtw_device_lat_e5", "rtw_device_lon_e5",
+                "rtw_device_coordinates_timestamp"
+            };
+            int32_t geo[3]{};
+            if (!RTWMLSGetInts(geoKeys, geo, 3) ||
+                weatherLat != geo[0] || weatherLon != geo[1]) {
+                RTWInfo("Device weather cache rejected: cached weather and device coordinates do not match.");
+                return;
+            }
+            const std::time_t now = std::time(nullptr);
+            if (now == static_cast<std::time_t>(-1) || geo[2] <= 0 ||
+                geo[2] > now || static_cast<long long>(now) - geo[2] > 7LL * 86400LL) {
+                RTWInfo("Device weather cache rejected: coordinate-cache timestamp is invalid or too old.");
+                return;
+            }
+        } else {
+            // v0.19.1 and earlier did not tag Device weather cache with its
+            // public-IP coordinates. Keep a recent legacy cache usable offline,
+            // but explicitly mark that its original location cannot be proven.
+            RTWInfo("Using recent legacy Device weather cache without coordinate tags as provisional offline fallback.");
+        }
+
         const std::time_t now = std::time(nullptr);
-        if (now == static_cast<std::time_t>(-1) || values[1] <= 0 || values[1] > now ||
-            geo[2] <= 0 || geo[2] > now ||
-            static_cast<long long>(now) - geo[2] > 7LL * 86400LL) {
-            RTWInfo("Device weather cache rejected: timestamp or coordinate-cache age is invalid.");
+        if (now == static_cast<std::time_t>(-1) || values[1] <= 0 || values[1] > now) {
+            RTWInfo("Device weather cache rejected: timestamp is invalid.");
             return;
         }
-        if (!rtw::IsSupportedWmoCode(values[0]) || values[2] < 0 || values[2] > 10000 ||
-            values[3] < 0 || values[3] > 100 || values[4] < 0 || values[4] > 400) {
+        if (!rtw::IsSupportedWmoCode(values[0]) ||
+            values[2] < 0 || values[2] > 10000 ||
+            values[3] < 0 || values[3] > 100 ||
+            values[4] < 0 || values[4] > 400) {
             RTWError("Device weather cache rejected: WMO or telemetry is outside validated ranges.");
             return;
         }
-        cachedCode = values[0]; cachedPrecipTenths = values[2];
-        cachedCloudCover = values[3]; cachedWindSpeed = values[4];
+        cachedCode = values[0];
+        cachedPrecipTenths = values[2];
+        cachedCloudCover = values[3];
+        cachedWindSpeed = values[4];
         age = static_cast<long long>(now) - values[1];
     }
+
     if (age < 0 || age > 24LL * 3600LL) {
         RTWInfo("Weather cache rejected: timestamp unknown, in the future, or older than 24 hours (age %lld minutes).",
                 age >= 0 ? age / 60 : -1LL);
@@ -1179,7 +1200,8 @@ void QueueCachedWeather() {
     }
     RTWInfo("Fresh-enough cached weather queued: source=%s, preset=%d, WMO=%d, GTA target=%d, age=%lld minutes.",
             g_syncMode.load() == 1 ? "LOCATION_PRESET" : "DEVICE",
-            g_syncMode.load() == 1 ? g_activePreset.load() : 0, cachedCode, mapped, age / 60);
+            g_syncMode.load() == 1 ? g_activePreset.load() : 0,
+            cachedCode, mapped, age / 60);
 }
 void OnToggleChanged(int oldValue, int newValue, void* data) {
     const auto setting = static_cast<ToggleSetting>(reinterpret_cast<intptr_t>(data));
