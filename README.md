@@ -227,3 +227,11 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Adds a complete file-log session header with date, weekday, and 24-hour local time. The existing ClockUpdate RVA, native weather opcode 01B5, Device default, preset defaults, and graphics boundary remain unchanged.
 - CI still verifies the ARM64 ELF and AML exports; this does not replace runtime testing on the target phone/game build.
 \n\n## Version 0.19.5 — settings callback validation\n- Validates SA Utils callback values for Plugin Enabled, Sync Time, Sync Weather, Sync Mode, and Active Location Preset before mutating runtime state. Unexpected values are rejected and logged instead of being allowed to create invalid modes or preset indices.\n- Keeps the existing game-thread boundary, fixed GTA SA 2.10 ARM64 RVAs, native weather opcode 01B5, detached worker, cache formats, and graphics boundary unchanged.\n- Corrects the GitHub Actions artifact label to match the plugin metadata version.\n- Host-side mapping/retry tests and ARM64 ELF/export verification remain the CI checks; runtime compatibility still requires testing on the target device.\n
+
+## Version 0.19.6 — source-aware diagnostics and callback validation
+- Clock-source diagnostics now log every actual transition between Android device-local time, preset-mode device-time fallback, and the active preset UTC offset. This fixes the previous process-wide one-shot flags that could hide later source changes after switching presets or sync mode.
+- Current-weather requests log elapsed transport/validation time. A transport failure is reported as such; no HTTP status is fabricated because the pinned AML download API exposes only a success/failure result.
+- Weather mapping diagnostics explicitly record the validated WMO-to-GTA target with the telemetry used for the decision.
+- The Weather Refresh Interval callback now rejects out-of-range indices instead of silently substituting 15 minutes.
+- The fixed ClockUpdate RVA, native 01B5 weather command, detached worker, cache schema, device default, preset defaults, and graphics boundary remain unchanged.
+- CI host tests and ARM64 ELF/export checks do not replace runtime testing on the target GTA SA Android 2.10 ARM64 installation.
