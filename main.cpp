@@ -21,7 +21,7 @@
 #include <thread>
 #include <system_error>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19.2, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19.3, Rayy)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
