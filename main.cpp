@@ -3,6 +3,7 @@
 #include <mod/config.h>
 #include "isautils.h"
 #include "weather_mapping.h"
+#include "network_policy.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -20,7 +21,7 @@
 #include <thread>
 #include <system_error>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19.1, GTASA RealTime)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19.2, GTASA RealTime)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -80,7 +81,22 @@ bool TryInitFileLogAt(const char* base, const char* label, bool writeEnabled) {
     FILE* f = std::fopen(path, "a");
     if (!f) return false;
     std::snprintf(g_fileLogPath, sizeof(g_fileLogPath), "%s", path);
-    std::fprintf(f, "\n--- RealTime World session started (%s) ---\n", label);
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+    char date[24] = "unavailable", clock[24] = "unavailable";
+    const char* day = "unavailable";
+    static const char* kDays[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    if (now != static_cast<std::time_t>(-1) && localtime_r(&now, &local)) {
+        std::strftime(date, sizeof(date), "%Y-%m-%d", &local);
+        std::strftime(clock, sizeof(clock), "%H:%M:%S", &local);
+        if (local.tm_wday >= 0 && local.tm_wday <= 6) day = kDays[local.tm_wday];
+    }
+    std::fprintf(f,
+        "\n==================================================\n"
+        "RealTime World - Session Started\n"
+        "Date       : %s\nDay        : %s\nTime       : %s (24-hour, device local)\n"
+        "Log source : %s\n==================================================\n",
+        date, day, clock, label);
     std::fclose(f);
     return true;
 }
@@ -161,11 +177,38 @@ void RTWMLSSaveFile() {
     std::lock_guard<std::mutex> lock(g_mlsMutex);
     if (aml) aml->MLSSaveFile();
 }
+bool RTWMLSGetInts(const char* const* keys, int32_t* values, size_t count) {
+    if (!keys || !values || !aml) return false;
+    std::lock_guard<std::mutex> lock(g_mlsMutex);
+    for (size_t i = 0; i < count; ++i)
+        if (!aml->MLSGetInt(keys[i], &values[i])) return false;
+    return true;
+}
+void RTWMLSSetIntsAndSave(const char* const* keys, const int32_t* values, size_t count) {
+    if (!keys || !values || !aml) return;
+    std::lock_guard<std::mutex> lock(g_mlsMutex);
+    for (size_t i = 0; i < count; ++i) aml->MLSSetInt(keys[i], values[i]);
+    aml->MLSSaveFile();
+}
 constexpr const char* kSettings = "Settings";
 uintptr_t g_game = 0;
 std::atomic<bool> g_enabled{true}, g_syncClock{true}, g_syncWeather{true};
-std::atomic<int> g_pendingGtaWeather{-1};
-std::atomic<unsigned int> g_pendingWeatherGeneration{0};
+constexpr uint64_t kNoPendingWeatherCommand = ~uint64_t{0};
+std::atomic<uint64_t> g_pendingWeatherCommand{kNoPendingWeatherCommand};
+void QueueWeatherCommand(unsigned int generation, int target) {
+    if (target < 0 || target > 255) return;
+    const uint64_t packed = (static_cast<uint64_t>(generation) << 32) | static_cast<uint32_t>(target);
+    g_pendingWeatherCommand.store(packed, std::memory_order_release);
+}
+void ClearPendingWeatherCommand() {
+    g_pendingWeatherCommand.store(kNoPendingWeatherCommand, std::memory_order_release);
+}
+void ClearPendingWeatherCommandIfMatches(unsigned int generation, int target) {
+    const uint64_t packed = (static_cast<uint64_t>(generation) << 32) | static_cast<uint32_t>(target);
+    uint64_t expected = packed;
+    g_pendingWeatherCommand.compare_exchange_strong(expected, kNoPendingWeatherCommand,
+        std::memory_order_acq_rel, std::memory_order_acquire);
+}
 std::atomic<int> g_lastClockLogStamp{-1};
 std::atomic<int64_t> g_lastClockErrorLogMs{0};
 std::atomic<int> g_lastWeatherCode{-1};
@@ -194,6 +237,7 @@ std::atomic<bool> g_presetTimezoneReady{false};
 std::atomic<bool> g_presetTimezoneRefreshNeeded{false};
 std::atomic<unsigned int> g_presetTimezoneGeneration{0};
 std::atomic<int> g_presetTimezonePreset{0};
+std::atomic<int64_t> g_lastDeviceGeoAttemptMs{0};
 ISAUtils* sautils = nullptr;
 
 // Wake the single scheduler immediately without polling every frame/second.
@@ -252,43 +296,46 @@ bool ValidCoordinates(double lat, double lon) {
 }
 
 bool GetPresetCoordinates(int preset, double& lat, double& lon);
-void SavePresetWeatherCache(int p,int code,int precip,int cloud,int wind,
-                            double latitude,double longitude){
- if(!aml||p<1||p>10||!rtw::IsSupportedWmoCode(code)||
-    precip<0||precip>10000||cloud<0||cloud>100||wind<0||wind>400||
-    !ValidCoordinates(latitude,longitude))return;
- char k[80];
- std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);RTWMLSSetInt(k,code);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);RTWMLSSetInt(k,precip);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);RTWMLSSetInt(k,cloud);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);RTWMLSSetInt(k,wind);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_timestamp_%d",p);RTWMLSSetInt(k,static_cast<int32_t>(std::time(nullptr)));
- std::snprintf(k,sizeof(k),"rtw_preset_weather_lat_e5_%d",p);RTWMLSSetInt(k,static_cast<int32_t>(std::lround(latitude*100000.0)));
- std::snprintf(k,sizeof(k),"rtw_preset_weather_lon_e5_%d",p);RTWMLSSetInt(k,static_cast<int32_t>(std::lround(longitude*100000.0)));
- RTWMLSSaveFile();RTWInfo("Saved current-condition cache for preset %d (current WMO %d).",p,code);
+void SavePresetWeatherCache(int preset, int code, int precip, int cloud, int wind,
+                            double latitude, double longitude) {
+    if (!aml || preset < 1 || preset > 10 || !rtw::IsSupportedWmoCode(code) ||
+        precip < 0 || precip > 10000 || cloud < 0 || cloud > 100 ||
+        wind < 0 || wind > 400 || !ValidCoordinates(latitude, longitude)) return;
+    char storage[7][80]{};
+    const char* suffixes[] = {"code", "precip", "cloud", "wind", "timestamp", "lat_e5", "lon_e5"};
+    const char* keys[7];
+    for (int i = 0; i < 7; ++i) {
+        std::snprintf(storage[i], sizeof(storage[i]), "rtw_preset_weather_%s_%d", suffixes[i], preset);
+        keys[i] = storage[i];
+    }
+    const int32_t values[7] = {code, precip, cloud, wind,
+        static_cast<int32_t>(std::time(nullptr)),
+        static_cast<int32_t>(std::lround(latitude * 100000.0)),
+        static_cast<int32_t>(std::lround(longitude * 100000.0))};
+    RTWMLSSetIntsAndSave(keys, values, 7);
+    RTWInfo("Saved current-condition cache for preset %d (current WMO %d).", preset, code);
 }
-bool LoadPresetWeatherCache(int p,double latitude,double longitude,
-                            int& code,int& precip,int& cloud,int& wind,long long& age){
- if(!aml||p<1||p>10||!ValidCoordinates(latitude,longitude))return false;
- char k[80];int32_t v=0,ts=0,cachedLat=0,cachedLon=0;
- std::snprintf(k,sizeof(k),"rtw_preset_weather_lat_e5_%d",p);
- if(!RTWMLSGetInt(k,&cachedLat)||
-    cachedLat!=static_cast<int32_t>(std::lround(latitude*100000.0)))return false;
- std::snprintf(k,sizeof(k),"rtw_preset_weather_lon_e5_%d",p);
- if(!RTWMLSGetInt(k,&cachedLon)||
-    cachedLon!=static_cast<int32_t>(std::lround(longitude*100000.0)))return false;
- std::snprintf(k,sizeof(k),"rtw_preset_weather_code_%d",p);
- if(!RTWMLSGetInt(k,&v)||!rtw::IsSupportedWmoCode(static_cast<int>(v)))return false;
- code=static_cast<int>(v);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_precip_%d",p);
- if(!RTWMLSGetInt(k,&v)||v<0||v>10000)return false;precip=static_cast<int>(v);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_cloud_%d",p);
- if(!RTWMLSGetInt(k,&v)||v<0||v>100)return false;cloud=static_cast<int>(v);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_wind_%d",p);
- if(!RTWMLSGetInt(k,&v)||v<0||v>400)return false;wind=static_cast<int>(v);
- std::snprintf(k,sizeof(k),"rtw_preset_weather_timestamp_%d",p);
- const bool has=RTWMLSGetInt(k,&ts)&&ts>0;const std::time_t now=std::time(nullptr);
- age=has&&now>=ts?(long long)now-ts:-1;return true;
+bool LoadPresetWeatherCache(int preset, double latitude, double longitude,
+                            int& code, int& precip, int& cloud, int& wind, long long& age) {
+    if (!aml || preset < 1 || preset > 10 || !ValidCoordinates(latitude, longitude)) return false;
+    char storage[7][80]{};
+    const char* suffixes[] = {"code", "precip", "cloud", "wind", "timestamp", "lat_e5", "lon_e5"};
+    const char* keys[7];
+    for (int i = 0; i < 7; ++i) {
+        std::snprintf(storage[i], sizeof(storage[i]), "rtw_preset_weather_%s_%d", suffixes[i], preset);
+        keys[i] = storage[i];
+    }
+    int32_t values[7]{};
+    if (!RTWMLSGetInts(keys, values, 7) || !rtw::IsSupportedWmoCode(values[0]) ||
+        values[1] < 0 || values[1] > 10000 || values[2] < 0 || values[2] > 100 ||
+        values[3] < 0 || values[3] > 400 || values[4] <= 0 ||
+        values[5] != static_cast<int32_t>(std::lround(latitude * 100000.0)) ||
+        values[6] != static_cast<int32_t>(std::lround(longitude * 100000.0))) return false;
+    const std::time_t now = std::time(nullptr);
+    if (now == static_cast<std::time_t>(-1) || now < values[4]) return false;
+    age = static_cast<long long>(now) - values[4];
+    code = values[0]; precip = values[1]; cloud = values[2]; wind = values[3];
+    return true;
 }
 
 
@@ -376,17 +423,22 @@ bool RestorePresetTimezone(int preset) {
         return false;
     }
 
-    char offsetKey[64], timestampKey[64], latitudeKey[64], longitudeKey[64];
-    std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
-    std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
-    std::snprintf(latitudeKey, sizeof(latitudeKey), "rtw_preset_timezone_lat_e5_%d", preset);
-    std::snprintf(longitudeKey, sizeof(longitudeKey), "rtw_preset_timezone_lon_e5_%d", preset);
-    int32_t offset = 0, timestamp = 0, cachedLatE5 = 0, cachedLonE5 = 0;
-    if (!RTWMLSGetInt(offsetKey, &offset) ||
-        !RTWMLSGetInt(timestampKey, &timestamp) ||
-        !RTWMLSGetInt(latitudeKey, &cachedLatE5) ||
-        !RTWMLSGetInt(longitudeKey, &cachedLonE5) ||
-        offset < -43200 || offset > 50400 || timestamp <= 0 ||
+    char storage[4][80]{};
+    const char* suffixes[] = {"utc_offset", "timezone_timestamp", "timezone_lat_e5", "timezone_lon_e5"};
+    const char* keys[4];
+    for (int i = 0; i < 4; ++i) {
+        std::snprintf(storage[i], sizeof(storage[i]), "rtw_preset_%s_%d", suffixes[i], preset);
+        keys[i] = storage[i];
+    }
+    int32_t values[4]{};
+    if (!RTWMLSGetInts(keys, values, 4)) {
+        g_presetTimezoneRefreshNeeded.store(true);
+        RTWInfo("Preset %d has no complete coordinate-matched timezone cache; online lookup is required.", preset);
+        return false;
+    }
+    const int32_t offset = values[0], timestamp = values[1];
+    const int32_t cachedLatE5 = values[2], cachedLonE5 = values[3];
+    if (offset < -43200 || offset > 50400 || timestamp <= 0 ||
         cachedLatE5 != static_cast<int32_t>(std::lround(currentLat * 100000.0)) ||
         cachedLonE5 != static_cast<int32_t>(std::lround(currentLon * 100000.0))) {
         g_presetTimezoneRefreshNeeded.store(true);
@@ -416,41 +468,89 @@ bool RestorePresetTimezone(int preset) {
             preset, stale ? "provisional" : "validated", offset, ageSeconds / 86400LL);
     return true;
 }
+void SaveDeviceCoordinatesCache(double latitude, double longitude) {
+    if (!aml || !ValidCoordinates(latitude, longitude)) return;
+    const char* keys[] = {"rtw_device_lat_e5", "rtw_device_lon_e5", "rtw_device_coordinates_timestamp"};
+    const int32_t values[] = {
+        static_cast<int32_t>(std::lround(latitude * 100000.0)),
+        static_cast<int32_t>(std::lround(longitude * 100000.0)),
+        static_cast<int32_t>(std::time(nullptr))};
+    RTWMLSSetIntsAndSave(keys, values, 3);
+}
+
 bool GetDeviceCoordinates(double& lat, double& lon) {
     if (!aml) return false;
-    auto parseCoordinates = [&](const char* response, const char* latKey,
-                                const char* lonKey) -> bool {
-        auto readNumber = [&](const char* key, double& value) -> bool {
+    const char* cacheKeys[] = {"rtw_device_lat_e5", "rtw_device_lon_e5", "rtw_device_coordinates_timestamp"};
+    int32_t cache[3]{};
+    bool cacheValid = RTWMLSGetInts(cacheKeys, cache, 3);
+    const std::time_t now = std::time(nullptr);
+    double cachedLat = cache[0] / 100000.0, cachedLon = cache[1] / 100000.0;
+    long long age = -1;
+    cacheValid = cacheValid && cache[2] > 0 && now != static_cast<std::time_t>(-1) &&
+                 now >= cache[2] && ValidCoordinates(cachedLat, cachedLon);
+    if (cacheValid) age = static_cast<long long>(now) - cache[2];
+    constexpr long long kFreshSeconds = 86400LL;
+    constexpr long long kOfflineMaximumSeconds = 7LL * 86400LL;
+    if (cacheValid && age <= kFreshSeconds) {
+        lat = cachedLat; lon = cachedLon;
+        return true;
+    }
+    const int64_t steadyNow = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t previous = g_lastDeviceGeoAttemptMs.load();
+    if (previous > 0 && steadyNow - previous < 300000) {
+        if (cacheValid && age <= kOfflineMaximumSeconds) {
+            lat = cachedLat; lon = cachedLon;
+            return true;
+        }
+        return false;
+    }
+    g_lastDeviceGeoAttemptMs.store(steadyNow);
+    if (!aml->IsFileDownloadsEnabled()) {
+        if (cacheValid && age <= kOfflineMaximumSeconds) {
+            lat = cachedLat; lon = cachedLon;
+            RTWInfo("Device geolocation offline fallback: coordinate cache is %lld hours old.", age / 3600LL);
+            return true;
+        }
+        RTWInfo("Device geolocation unavailable: downloads disabled and no usable coordinate cache exists.");
+        return false;
+    }
+    auto parseCoordinates = [&](const char* response) -> bool {
+        if (!response) return false;
+        auto readNumber = [&](const char* key, double& output) -> bool {
             char token[48];
             std::snprintf(token, sizeof(token), "\"%s\"", key);
             const char* p = std::strstr(response, token);
             if (!p || !(p = std::strchr(p, ':'))) return false;
             ++p;
-            while (*p == ' ' || *p == '\t') ++p;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
             char* end = nullptr;
-            value = std::strtod(p, &end);
-            return end != p && std::isfinite(value) &&
-                   IsJsonNumberTerminator(end);
+            output = std::strtod(p, &end);
+            return end != p && std::isfinite(output) && IsJsonNumberTerminator(end);
         };
-        return response && readNumber(latKey, lat) && readNumber(lonKey, lon) &&
+        return readNumber("latitude", lat) && readNumber("longitude", lon) &&
                ValidCoordinates(lat, lon);
     };
-
     char response[4096]{};
     if (aml->DownloadFileToData("https://ipapi.co/json/", response, sizeof(response)) &&
-        parseCoordinates(response, "latitude", "longitude")) {
-        RTWInfo("Device geolocation provider: ipapi.co.");
+        parseCoordinates(response)) {
+        SaveDeviceCoordinatesCache(lat, lon);
+        RTWInfo("Device geolocation provider: ipapi.co; coordinates cached for 24 hours.");
         return true;
     }
-
-    // Independent backup provider; mobile carrier/VPN geolocation remains approximate.
     std::memset(response, 0, sizeof(response));
     if (aml->DownloadFileToData("https://ipwho.is/", response, sizeof(response)) &&
-        parseCoordinates(response, "latitude", "longitude")) {
-        RTWInfo("Device geolocation provider: ipwho.is fallback.");
+        parseCoordinates(response)) {
+        SaveDeviceCoordinatesCache(lat, lon);
+        RTWInfo("Device geolocation provider: ipwho.is fallback; coordinates cached for 24 hours.");
         return true;
     }
-    RTWInfo("Both public-IP geolocation providers failed or returned invalid coordinates.");
+    if (cacheValid && age <= kOfflineMaximumSeconds) {
+        lat = cachedLat; lon = cachedLon;
+        RTWInfo("Device geolocation providers failed; using coordinate cache (%lld hours old).", age / 3600LL);
+        return true;
+    }
+    RTWInfo("Both public-IP geolocation providers failed or returned invalid coordinates; no usable cache exists.");
     return false;
 }
 
@@ -535,34 +635,26 @@ bool ReadJsonDoubleInObject(const char* json, const char* objectKey,
 void SavePresetTimezoneOffset(int preset, int seconds,
                               unsigned int requestGeneration,
                               double latitude, double longitude) {
-    if (!aml || preset < 1 || preset > 10 ||
-        seconds < -43200 || seconds > 50400) return;
-
-    // Persist under the preset that initiated the request. A delayed response
-    // must never replace the active preset's in-memory timezone offset.
-    char offsetKey[64], timestampKey[64];
-    std::snprintf(offsetKey, sizeof(offsetKey), "rtw_preset_utc_offset_%d", preset);
-    std::snprintf(timestampKey, sizeof(timestampKey), "rtw_preset_timezone_timestamp_%d", preset);
-    char latitudeKey[64], longitudeKey[64];
-    std::snprintf(latitudeKey, sizeof(latitudeKey), "rtw_preset_timezone_lat_e5_%d", preset);
-    std::snprintf(longitudeKey, sizeof(longitudeKey), "rtw_preset_timezone_lon_e5_%d", preset);
-    RTWMLSSetInt(offsetKey, seconds);
-    RTWMLSSetInt(timestampKey, static_cast<int32_t>(std::time(nullptr)));
-    RTWMLSSetInt(latitudeKey, static_cast<int32_t>(std::lround(latitude * 100000.0)));
-    RTWMLSSetInt(longitudeKey, static_cast<int32_t>(std::lround(longitude * 100000.0)));
-    RTWMLSSaveFile();
-    RTWInfo("Preset %d timezone cache write submitted to AML storage (UTC offset %d seconds).",
-            preset, seconds);
-
-    const bool stillCurrent =
-        requestGeneration == g_locationConfigGeneration.load() &&
-        g_syncMode.load() == 1 &&
-        g_activePreset.load() == preset;
+    if (!aml || preset < 1 || preset > 10 || seconds < -43200 || seconds > 50400 ||
+        !ValidCoordinates(latitude, longitude)) return;
+    char storage[4][80]{};
+    const char* suffixes[] = {"utc_offset", "timezone_timestamp", "timezone_lat_e5", "timezone_lon_e5"};
+    const char* keys[4];
+    for (int i = 0; i < 4; ++i) {
+        std::snprintf(storage[i], sizeof(storage[i]), "rtw_preset_%s_%d", suffixes[i], preset);
+        keys[i] = storage[i];
+    }
+    const int32_t values[4] = {seconds, static_cast<int32_t>(std::time(nullptr)),
+        static_cast<int32_t>(std::lround(latitude * 100000.0)),
+        static_cast<int32_t>(std::lround(longitude * 100000.0))};
+    RTWMLSSetIntsAndSave(keys, values, 4);
+    RTWInfo("Preset %d timezone cache write submitted to AML storage (UTC offset %d seconds).", preset, seconds);
+    const bool stillCurrent = requestGeneration == g_locationConfigGeneration.load() &&
+        g_syncMode.load() == 1 && g_activePreset.load() == preset;
     if (!stillCurrent) {
         RTWInfo("Timezone result for preset %d cached but not activated because the active location changed.", preset);
         return;
     }
-
     g_presetUtcOffset.store(seconds);
     g_presetTimezonePreset.store(preset);
     g_presetTimezoneGeneration.store(requestGeneration);
@@ -577,7 +669,7 @@ bool FetchOpenMeteoTimezoneOnly(int preset, double lat, double lon,
         return false;
     char url[320], response[4096]{};
     std::snprintf(url, sizeof(url),
-        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=temperature_2m&timezone=auto",
+        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code&timezone=auto",
         lat, lon);
     RTWInfo("Timezone API request started: provider=Open-Meteo, preset=%d, coordinates=%.5f, %.5f.",
             preset, lat, lon);
@@ -609,271 +701,6 @@ bool FetchOpenMeteoTimezoneOnly(int preset, double lat, double lon,
     RTWInfo("Timezone API SUCCESS: provider=Open-Meteo, preset=%d, UTC offset=%+d seconds; preset cache updated.",
             preset, seconds);
     return true;
-}
-
-bool FetchTimezoneOffsetFallback(int preset, double lat, double lon,
-                                  unsigned int requestGeneration) {
-    if (!aml || preset < 1 || preset > 10 ||
-        !ValidCoordinates(lat, lon)) return false;
-    char url[320], response[4096]{};
-    std::snprintf(url, sizeof(url),
-        "https://timeapi.io/api/Time/current/coordinate?latitude=%.5f&longitude=%.5f",
-        lat, lon);
-    RTWInfo("Timezone API request started: provider=TimeAPI.io, preset=%d, coordinates=%.5f, %.5f.",
-            preset, lat, lon);
-    if (!aml->DownloadFileToData(url, response, sizeof(response))) {
-        RTWError("Timezone API FAILED: provider=TimeAPI.io, preset=%d (download/transport failure).",
-                 preset);
-        return false;
-    }
-    if (requestGeneration != g_locationConfigGeneration.load() ||
-        g_syncMode.load() != 1 || g_activePreset.load() != preset) {
-        RTWInfo("Discarding TimeAPI timezone response for an outdated preset.");
-        return false;
-    }
-    double offsetValue = 0.0;
-    bool found = ReadJsonDouble(response, "currentUtcOffsetSeconds", offsetValue) ||
-                 ReadJsonDouble(response, "utcOffsetSeconds", offsetValue) ||
-                 ReadJsonDouble(response, "utc_offset_seconds", offsetValue);
-    if (!found) {
-        // TimeAPI coordinate responses can expose currentUtcOffset as a
-        // structured hours/minutes/seconds object. Never read the unrelated
-        // top-level "seconds" field, which is the current clock's seconds.
-        double hours = 0.0, minutes = 0.0, remainder = 0.0;
-        const bool hasHours = ReadJsonDoubleInObject(response, "currentUtcOffset", "hours", hours);
-        const bool hasMinutes = ReadJsonDoubleInObject(response, "currentUtcOffset", "minutes", minutes);
-        const bool hasSeconds = ReadJsonDoubleInObject(response, "currentUtcOffset", "seconds", remainder);
-        if (hasHours || hasMinutes || hasSeconds) {
-            const double signSource = hours != 0.0 ? hours :
-                                      (minutes != 0.0 ? minutes : remainder);
-            const double sign = signSource < 0.0 ? -1.0 : 1.0;
-            offsetValue = sign * (std::fabs(hours) * 3600.0 +
-                                  std::fabs(minutes) * 60.0 +
-                                  std::fabs(remainder));
-            found = true;
-        }
-    }
-    if (!found || !std::isfinite(offsetValue) ||
-        offsetValue < -43200.0 || offsetValue > 50400.0) {
-        RTWError("Timezone API INVALID: provider=TimeAPI.io, preset=%d (missing, malformed, or out-of-range UTC offset).",
-                 preset);
-        return false;
-    }
-    const int seconds = static_cast<int>(offsetValue);
-    SavePresetTimezoneOffset(preset, seconds, requestGeneration, lat, lon);
-    if (!IsPresetTimezoneReadyForCurrentLocation()) {
-        RTWInfo("Timezone API response received for preset %d but was not activated because the selected location changed.",
-                preset);
-        return false;
-    }
-    RTWInfo("Timezone API SUCCESS: provider=TimeAPI.io, preset=%d, UTC offset=%+d seconds; preset cache updated.",
-            preset, seconds);
-    return true;
-}
-
-// Lightweight astronomy calculations. These are informational data and do not
-// modify GTA's timecycle or lighting files.
-double NormalizeDegrees(double value) {
-    value = std::fmod(value, 360.0);
-    return value < 0.0 ? value + 360.0 : value;
-}
-double DegreesToRadians(double value) { return value * 3.14159265358979323846 / 180.0; }
-double RadiansToDegrees(double value) { return value * 180.0 / 3.14159265358979323846; }
-
-bool CalculateSunEventUtc(int year, int month, int day, double latitude,
-                          double longitude, bool sunrise, int& minutesUtc) {
-    if (latitude < -89.8 || latitude > 89.8) return false;
-    const int N1 = static_cast<int>(std::floor(275.0 * month / 9.0));
-    const int N2 = static_cast<int>(std::floor((month + 9.0) / 12.0));
-    const int N3 = 1 + static_cast<int>(std::floor((year - 4.0 * std::floor(year / 4.0) + 2.0) / 3.0));
-    const int dayOfYear = N1 - (N2 * N3) + day - 30;
-    const double lngHour = longitude / 15.0;
-    const double t = dayOfYear + ((sunrise ? 6.0 : 18.0) - lngHour) / 24.0;
-    const double M = (0.9856 * t) - 3.289;
-    double L = M + (1.916 * std::sin(DegreesToRadians(M))) +
-               (0.020 * std::sin(2.0 * DegreesToRadians(M))) + 282.634;
-    L = NormalizeDegrees(L);
-    double RA = RadiansToDegrees(std::atan(0.91764 * std::tan(DegreesToRadians(L))));
-    RA = NormalizeDegrees(RA);
-    RA += (std::floor(L / 90.0) * 90.0) - (std::floor(RA / 90.0) * 90.0);
-    RA /= 15.0;
-    const double sinDec = 0.39782 * std::sin(DegreesToRadians(L));
-    const double cosDec = std::cos(std::asin(sinDec));
-    const double cosH = (std::cos(DegreesToRadians(90.833)) -
-        (sinDec * std::sin(DegreesToRadians(latitude)))) /
-        (cosDec * std::cos(DegreesToRadians(latitude)));
-    if (cosH > 1.0 || cosH < -1.0) return false; // Polar day/night.
-    const double H = (sunrise ? 360.0 - RadiansToDegrees(std::acos(cosH))
-                              : RadiansToDegrees(std::acos(cosH))) / 15.0;
-    const double localMeanTime = H + RA - (0.06571 * t) - 6.622;
-    double utcHours = std::fmod(localMeanTime - lngHour, 24.0);
-    if (utcHours < 0.0) utcHours += 24.0;
-    minutesUtc = static_cast<int>(std::round(utcHours * 60.0)) % 1440;
-    return true;
-}
-
-const char* FindDailyArray(const char* json, const char* key,
-                           const char*& endObject) {
-    endObject = nullptr;
-    if (!json || !key) return nullptr;
-    const char* object = std::strstr(json, "\"daily\"");
-    if (!object) return nullptr;
-    const char* begin = std::strchr(object, '{');
-    if (!begin) return nullptr;
-    endObject = std::strchr(begin, '}');
-    if (!endObject) return nullptr;
-
-    char token[80];
-    std::snprintf(token, sizeof(token), "\"%s\"", key);
-    const char* p = std::strstr(begin, token);
-    if (!p || p >= endObject || !(p = std::strchr(p, ':')) || p >= endObject)
-        return nullptr;
-    ++p;
-    while (p < endObject && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
-    if (p >= endObject || *p != '[') return nullptr;
-    return p + 1;
-}
-
-bool ParseFirstArrayNumber(const char* json, const char* key, int& value) {
-    const char* endObject = nullptr;
-    const char* p = FindDailyArray(json, key, endObject);
-    if (!p || p >= endObject || (*p != '-' && (*p < '0' || *p > '9'))) return false;
-    char* end = nullptr;
-    const long parsed = std::strtol(p, &end, 10);
-    if (end == p || end > endObject || parsed < -2147483647L - 1L ||
-        parsed > 2147483647L) return false;
-    if (end < endObject && *end != ',' && *end != ']' &&
-        *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') return false;
-    value = static_cast<int>(parsed);
-    return true;
-}
-
-bool ParseFirstArrayDouble(const char* json, const char* key, double& value) {
-    const char* endObject = nullptr;
-    const char* p = FindDailyArray(json, key, endObject);
-    if (!p || p >= endObject || *p == 'n' || *p == 'N') return false;
-    char* end = nullptr;
-    const double parsed = std::strtod(p, &end);
-    if (end == p || end > endObject || !std::isfinite(parsed)) return false;
-    if (end < endObject && *end != ',' && *end != ']' &&
-        *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') return false;
-    value = parsed;
-    return true;
-}
-
-bool ParseFirstArrayString(const char* json, const char* key, char* out, size_t outSize) {
-    if (!out || outSize < 2) return false;
-    const char* endObject = nullptr;
-    const char* p = FindDailyArray(json, key, endObject);
-    if (!p || p >= endObject || *p != '"') return false;
-    ++p;
-    const char* end = std::strchr(p, '"');
-    if (!end || end >= endObject) return false;
-    const size_t length = static_cast<size_t>(end - p);
-    const size_t copyLength = length < outSize - 1 ? length : outSize - 1;
-    std::memcpy(out, p, copyLength);
-    out[copyLength] = '\0';
-    return copyLength > 0;
-}
-
-int ParseIsoLocalMinute(const char* value) {
-    if (!value) return -1;
-    const char* t = std::strchr(value, 'T');
-    if (!t) return -1;
-    int hour = -1, minute = -1;
-    if (std::sscanf(t + 1, "%d:%d", &hour, &minute) != 2 ||
-        hour < 0 || hour > 23 || minute < 0 || minute > 59) return -1;
-    return hour * 60 + minute;
-}
-
-
-void UpdateAstronomyAndForecast(const char* response, double lat, double lon) {
-    if (!response) return;
-    const std::time_t now = std::time(nullptr);
-    std::tm utc{};
-    if (now == static_cast<std::time_t>(-1) || !gmtime_r(&now, &utc)) return;
-    int sunrise = -1, sunset = -1;
-    if (CalculateSunEventUtc(utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-                             lat, lon, true, sunrise) &&
-        CalculateSunEventUtc(utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-                             lat, lon, false, sunset)) {
-        RTWMLSSetInt("rtw_sunrise_utc_min", sunrise);
-        RTWMLSSetInt("rtw_sunset_utc_min", sunset);
-        RTWInfo("Astronomy: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
-                     sunrise / 60, sunrise % 60, sunset / 60, sunset % 60);
-    } else {
-        RTWInfo("Astronomy: sunrise/sunset unavailable at this latitude today (polar conditions).");
-    }
-    // Current-condition telemetry is stored as scaled integers to keep MLS portable.
-    double currentValue = 0.0;
-    if (ReadJsonDoubleInObject(response, "current", "temperature_2m", currentValue))
-        RTWMLSSetInt("rtw_current_temp_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
-    if (ReadJsonDoubleInObject(response, "current", "apparent_temperature", currentValue))
-        RTWMLSSetInt("rtw_current_apparent_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
-    if (ReadJsonDoubleInObject(response, "current", "relative_humidity_2m", currentValue))
-        RTWMLSSetInt("rtw_current_humidity", static_cast<int32_t>(std::lround(currentValue)));
-    if (ReadJsonDoubleInObject(response, "current", "pressure_msl", currentValue))
-        RTWMLSSetInt("rtw_current_pressure_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
-    if (ReadJsonDoubleInObject(response, "current", "wind_direction_10m", currentValue))
-        RTWMLSSetInt("rtw_current_wind_direction", static_cast<int32_t>(std::lround(currentValue)));
-    if (ReadJsonDoubleInObject(response, "current", "uv_index", currentValue))
-        RTWMLSSetInt("rtw_current_uv_tenths", static_cast<int32_t>(std::lround(currentValue * 10.0)));
-    if (ReadJsonDoubleInObject(response, "current", "is_day", currentValue))
-        RTWMLSSetInt("rtw_current_is_day", currentValue >= 0.5 ? 1 : 0);
-    RTWMLSSetInt("rtw_current_metrics_timestamp", static_cast<int32_t>(now));
-
-    int forecastCode = -1, precipitationChance = -1;
-    bool hasDailyData = false;
-    if (ParseFirstArrayNumber(response, "weather_code", forecastCode) &&
-        forecastCode >= 0 && forecastCode <= 99) {
-        RTWMLSSetInt("rtw_forecast_weather_code", forecastCode);
-        hasDailyData = true;
-    }
-    if (ParseFirstArrayNumber(response, "precipitation_probability_max", precipitationChance) &&
-        precipitationChance >= 0 && precipitationChance <= 100) {
-        RTWMLSSetInt("rtw_forecast_precip_probability", precipitationChance);
-        hasDailyData = true;
-    }
-    double dailyValue = 0.0;
-    if (ParseFirstArrayDouble(response, "temperature_2m_max", dailyValue)) {
-        RTWMLSSetInt("rtw_forecast_temp_max_tenths",
-            static_cast<int32_t>(std::lround(dailyValue * 10.0)));
-        hasDailyData = true;
-    }
-    if (ParseFirstArrayDouble(response, "temperature_2m_min", dailyValue)) {
-        RTWMLSSetInt("rtw_forecast_temp_min_tenths",
-            static_cast<int32_t>(std::lround(dailyValue * 10.0)));
-        hasDailyData = true;
-    }
-    if (ParseFirstArrayDouble(response, "uv_index_max", dailyValue)) {
-        RTWMLSSetInt("rtw_forecast_uv_max_tenths",
-            static_cast<int32_t>(std::lround(dailyValue * 10.0)));
-        hasDailyData = true;
-    }
-    char isoTime[48]{};
-    if (ParseFirstArrayString(response, "sunrise", isoTime, sizeof(isoTime))) {
-        const int localMinute = ParseIsoLocalMinute(isoTime);
-        if (localMinute >= 0) {
-            RTWMLSSetInt("rtw_sunrise_local_min", localMinute);
-            hasDailyData = true;
-        }
-    }
-    if (ParseFirstArrayString(response, "sunset", isoTime, sizeof(isoTime))) {
-        const int localMinute = ParseIsoLocalMinute(isoTime);
-        if (localMinute >= 0) {
-            RTWMLSSetInt("rtw_sunset_local_min", localMinute);
-            hasDailyData = true;
-        }
-    }
-    if (hasDailyData) {
-        RTWMLSSetInt("rtw_forecast_timestamp", static_cast<int32_t>(now));
-        if (forecastCode >= 0 && precipitationChance >= 0)
-            RTWInfo("Forecast cached: WMO %d, rain chance %d%%.",
-                    forecastCode, precipitationChance);
-        else
-            RTWInfo("Partial daily forecast data cached from Open-Meteo.");
-    }
-    RTWMLSSaveFile();
 }
 
 bool GetAndroidLocalClock(uint8_t& hour, uint8_t& minute, uint8_t& day) {
@@ -959,197 +786,107 @@ bool SyncClock() {
 #endif
 }
 
-bool FetchWeatherCode(int& code) {
+bool FetchWeatherCode(int& code, double& outLatitude, double& outLongitude) {
 #if defined(AML64)
     if (!aml || !aml->IsFileDownloadsEnabled()) {
-        RTWError("Network sync skipped: AML file downloads are disabled; a fresh preset timezone API lookup cannot run.");
+        RTWInfo("Network sync skipped: AML file downloads are disabled; cached clock/weather fallback remains active.");
         return false;
     }
     const unsigned int requestGeneration = g_locationConfigGeneration.load();
     const int requestMode = g_syncMode.load();
     const int requestPreset = g_activePreset.load();
-    double lat = 0.0, lon = 0.0;
+    double latitude = 0.0, longitude = 0.0;
     const bool coordinatesValid = requestMode == 0
-        ? GetDeviceCoordinates(lat, lon)
-        : GetPresetCoordinates(requestPreset, lat, lon);
-    if (coordinatesValid) {
-        RTWInfo("Weather request source: mode=%s, preset=%d, coordinates=%.5f, %.5f.",
-                requestMode == 1 ? "LOCATION_PRESET" : "DEVICE",
-                requestMode == 1 ? requestPreset : 0, lat, lon);
-    }
+        ? GetDeviceCoordinates(latitude, longitude)
+        : GetPresetCoordinates(requestPreset, latitude, longitude);
     if (!coordinatesValid) {
         if (requestMode == 0)
-            RTWError("Device-mode public-IP geolocation failed or returned invalid coordinates; check internet/provider availability.");
+            RTWInfo("Device weather lookup skipped: no valid public-IP coordinate or usable coordinate cache.");
         else
-            RTWError("Preset %d has invalid coordinates. Check Latitude and Longitude in the RealTime World INI.",requestPreset);
+            RTWError("Preset %d has invalid coordinates. Check Latitude and Longitude in the RealTime World INI.", requestPreset);
         return false;
     }
-    // Prioritize preset timezone acquisition before the larger weather
-    // request. ClockUpdate can begin applying real local time as soon as this
-    // small response is validated; weather networking must not be a
-    // prerequisite for the first clock correction.
-    if (requestMode == 1 && g_syncClock.load() &&
-        (!IsPresetTimezoneReadyForCurrentLocation() ||
-         g_presetTimezoneRefreshNeeded.load())) {
-        RTWInfo("Prioritizing timezone lookup for active preset %d before weather refresh.",
-                requestPreset);
-        if (!FetchOpenMeteoTimezoneOnly(requestPreset, lat, lon, requestGeneration)) {
-            if (!FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration))
-                RTWInfo("Preset timezone providers unavailable; clock sync will retry while weather refresh continues.");
-        }
-    }
-    if (requestGeneration != g_locationConfigGeneration.load()) {
-        RTWInfo("Discarding location request because the active preset changed before weather lookup.");
-        return false;
-    }
-    // When weather sync is disabled, do not make unnecessary weather requests.
-    // The worker still retries this function if the preset timezone is missing.
-    if (!g_syncWeather.load())
-        return IsPresetTimezoneReadyForCurrentLocation();
+    outLatitude = latitude;
+    outLongitude = longitude;
 
-    char url[768], response[16384]{};
+    if (!g_syncWeather.load()) {
+        if (requestMode == 1 && g_syncClock.load() &&
+            (!IsPresetTimezoneReadyForCurrentLocation() || g_presetTimezoneRefreshNeeded.load()))
+            return FetchOpenMeteoTimezoneOnly(requestPreset, latitude, longitude, requestGeneration);
+        return false;
+    }
+    if (requestGeneration != g_locationConfigGeneration.load() ||
+        requestMode != g_syncMode.load() ||
+        (requestMode == 1 && requestPreset != g_activePreset.load())) {
+        RTWInfo("Discarding weather request before network access because the active location changed.");
+        return false;
+    }
+
+    char url[640], response[8192]{};
     std::snprintf(url, sizeof(url),
-        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,uv_index,is_day&daily=weather_code,precipitation_probability_max,temperature_2m_max,temperature_2m_min,uv_index_max,sunrise,sunset&forecast_days=1&timezone=auto",
-        lat, lon);
-    // Network I/O runs only on the dedicated worker, never in the game hook.
-    // A successful HTTP download is not sufficient: validate the JSON payload,
-    // and use wttr.in if Open-Meteo returns an error page or an unexpected schema.
-    auto tryWttrFallback = [&]() -> bool {
-        char fallbackUrl[256], fallback[16384]{};
-        std::snprintf(fallbackUrl, sizeof(fallbackUrl),
-                      "https://wttr.in/%.4f,%.4f?format=j1", lat, lon);
-        if (!aml->DownloadFileToData(fallbackUrl, fallback, sizeof(fallback))) {
-            RTWInfo("wttr.in download failed; no live weather provider returned data.");
-            return false;
-        }
-        if (requestGeneration != g_locationConfigGeneration.load() ||
-            requestMode != g_syncMode.load() ||
-            (requestMode == 1 && requestPreset != g_activePreset.load())) {
-            RTWInfo("Discarding wttr.in response for an outdated location.");
-            return false;
-        }
-        const char* p = std::strstr(fallback, "\"weatherCode\"");
-        if (!p || !(p = std::strchr(p, ':'))) {
-            RTWInfo("wttr.in response has no weatherCode field.");
-            return false;
-        }
-        ++p;
-        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-        if (*p == '"') ++p;
-        if (*p < '0' || *p > '9') {
-            RTWInfo("wttr.in returned a non-numeric weatherCode.");
-            return false;
-        }
-        char* codeEnd = nullptr;
-        const long wttrCode = std::strtol(p, &codeEnd, 10);
-        if (codeEnd == p || wttrCode < 0 || wttrCode > 999 ||
-            (*codeEnd != '"' && *codeEnd != ',' && *codeEnd != '}' &&
-             *codeEnd != ' ' && *codeEnd != '\t' && *codeEnd != '\r' &&
-             *codeEnd != '\n')) {
-            RTWInfo("wttr.in returned an invalid or out-of-range weatherCode.");
-            return false;
-        }
-        switch (static_cast<int>(wttrCode)) {
-            case 113: code = 0; break;
-            case 116: code = 2; break;
-            case 119: case 122: code = 3; break;
-            case 143: case 248: case 260: code = 45; break;
-            case 176: case 263: case 266: case 293: case 296:
-            case 353: case 356: code = 61; break;
-            case 299: case 302: case 305: case 308: case 311:
-            case 314: case 317: case 350: case 362: case 365:
-            case 374: case 377: code = 65; break;
-            case 179: case 182: case 185: case 227: case 230:
-            case 323: case 326: case 329: case 332: case 335:
-            case 338: case 368: case 371: code = 71; break;
-            case 200: code = 95; break;
-            default: code = -1; break;
-        }
-        if (code < 0 || code > 99) {
-            RTWInfo("wttr.in weatherCode %ld has no supported WMO mapping.", wttrCode);
-            return false;
-        }
-        g_weatherPrecipitationTenths.store(0);
-        g_weatherCloudCover.store(50);
-        g_weatherWindSpeed.store(0);
-        if (requestMode == 1)
-            SavePresetWeatherCache(requestPreset, code, 0, 50, 0, lat, lon);
-        RTWInfo("Weather provider fallback succeeded: wttr.in (mapped WMO %d).", code);
-        return true;
-    };
-
-    const bool downloaded = aml->DownloadFileToData(url, response, sizeof(response));
-    if (!downloaded) {
-        RTWInfo("Open-Meteo download failed; trying wttr.in weather fallback.");
-        // Timezone providers were already tried before the weather request.
-        // Do not serialize another timeout here; preserve the retry scheduler
-        // and let the next worker cycle retry missing timezone data.
-        if (tryWttrFallback()) return true;
-        RTWInfo("All weather providers failed; keeping cached weather.");
+        "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=weather_code,precipitation,cloud_cover,wind_speed_10m&timezone=auto",
+        latitude, longitude);
+    RTWInfo("Current-weather request started: provider=Open-Meteo, mode=%s, preset=%d.",
+            requestMode == 1 ? "LOCATION_PRESET" : "DEVICE",
+            requestMode == 1 ? requestPreset : 0);
+    if (!aml->DownloadFileToData(url, response, sizeof(response))) {
+        RTWInfo("Open-Meteo current-weather request failed; retaining the last known GTA weather.");
         return false;
     }
-    if (requestGeneration != g_locationConfigGeneration.load()) {
-        RTWInfo("Discarding weather response for an outdated location or sync mode.");
+    if (requestGeneration != g_locationConfigGeneration.load() ||
+        requestMode != g_syncMode.load() ||
+        (requestMode == 1 && requestPreset != g_activePreset.load())) {
+        RTWInfo("Discarding current-weather response for an outdated mode/preset generation.");
         return false;
     }
-    // Preserve the timezone result even if the weather payload's current
-    // condition is malformed and the wttr.in fallback must supply the code.
     if (requestMode == 1) {
         double offsetValue = 0.0;
         if (ReadJsonDouble(response, "utc_offset_seconds", offsetValue) &&
-            std::isfinite(offsetValue) &&
-            offsetValue >= -43200.0 && offsetValue <= 50400.0) {
+            std::isfinite(offsetValue) && offsetValue >= -43200.0 && offsetValue <= 50400.0) {
             SavePresetTimezoneOffset(requestPreset, static_cast<int>(offsetValue),
-                                     requestGeneration, lat, lon);
-        } else if (g_syncClock.load() && !IsPresetTimezoneReadyForCurrentLocation()) {
-            FetchTimezoneOffsetFallback(requestPreset, lat, lon, requestGeneration);
+                                     requestGeneration, latitude, longitude);
+        } else if (g_syncClock.load()) {
+            RTWInfo("Current-weather response has no valid timezone offset; preset clock remains on device-time fallback.");
         }
     }
+
     code = ReadWeatherCode(response);
     if (code < 0 || !rtw::IsSupportedWmoCode(code)) {
-        RTWInfo("Open-Meteo downloaded a response but current.weather_code was missing, invalid, or unsupported; trying wttr.in fallback.");
-        if (tryWttrFallback()) return true;
-        RTWInfo("Open-Meteo and wttr.in responses were unusable; keeping cached weather.");
+        RTWError("Open-Meteo current.weather_code is missing, invalid, or unsupported; retaining the last known GTA weather.");
         return false;
     }
     double precipitation = 0.0, cloudCover = 50.0, windSpeed = 0.0;
-    const bool hasPrecipitation =
-        ReadJsonDoubleInObject(response, "current", "precipitation", precipitation);
-    const bool hasCloudCover =
-        ReadJsonDoubleInObject(response, "current", "cloud_cover", cloudCover);
-    const bool hasWindSpeed =
-        ReadJsonDoubleInObject(response, "current", "wind_speed_10m", windSpeed);
-    // Reject impossible telemetry instead of silently clamping corrupt data.
+    const bool hasPrecipitation = ReadJsonDoubleInObject(response, "current", "precipitation", precipitation);
+    const bool hasCloudCover = ReadJsonDoubleInObject(response, "current", "cloud_cover", cloudCover);
+    const bool hasWindSpeed = ReadJsonDoubleInObject(response, "current", "wind_speed_10m", windSpeed);
     if ((hasPrecipitation && (precipitation < 0.0 || precipitation > 1000.0)) ||
         (hasCloudCover && (cloudCover < 0.0 || cloudCover > 100.0)) ||
         (hasWindSpeed && (windSpeed < 0.0 || windSpeed > 400.0))) {
-        RTWError("Current weather telemetry rejected: out-of-range precipitation/cloud/wind value.");
+        RTWError("Current weather telemetry rejected: precipitation/cloud/wind is outside validated ranges.");
         return false;
     }
-    if (!hasPrecipitation || !hasCloudCover || !hasWindSpeed) {
-        RTWInfo("Current weather telemetry partial: precipitation=%s, cloud_cover=%s, wind_speed=%s; conservative defaults used for missing fields.",
-            hasPrecipitation ? "valid" : "missing",
-            hasCloudCover ? "valid" : "missing",
-            hasWindSpeed ? "valid" : "missing");
+    if (!hasPrecipitation || !hasCloudCover || !hasWindSpeed)
+        RTWInfo("Current weather telemetry partial: missing fields use conservative defaults.");
+    if (requestGeneration != g_locationConfigGeneration.load() ||
+        requestMode != g_syncMode.load() ||
+        (requestMode == 1 && requestPreset != g_activePreset.load())) {
+        RTWInfo("Discarding validated weather because the active location changed before publication.");
+        return false;
     }
-    RTWInfo("Current weather validated: WMO=%d, precipitation=%.1f mm, cloud=%d%%, wind=%.1f km/h.",
-        code, precipitation, static_cast<int>(std::lround(cloudCover)), windSpeed);
-    UpdateAstronomyAndForecast(response, lat, lon);
     g_weatherPrecipitationTenths.store(static_cast<int>(std::lround(precipitation * 10.0)));
     g_weatherCloudCover.store(static_cast<int>(std::lround(cloudCover)));
     g_weatherWindSpeed.store(static_cast<int>(std::lround(windSpeed)));
-    if (requestMode == 1) {
-        SavePresetWeatherCache(requestPreset, code,
-            g_weatherPrecipitationTenths.load(),
-            g_weatherCloudCover.load(),
-            g_weatherWindSpeed.load(), lat, lon);
-    }
+    if (requestMode == 1)
+        SavePresetWeatherCache(requestPreset, code, g_weatherPrecipitationTenths.load(),
+            g_weatherCloudCover.load(), g_weatherWindSpeed.load(), latitude, longitude);
+    RTWInfo("Current weather validated: WMO=%d, precipitation=%.1f mm, cloud=%d%%, wind=%.1f km/h.",
+            code, precipitation, static_cast<int>(std::lround(cloudCover)), windSpeed);
     return true;
 #else
+    (void)code; (void)outLatitude; (void)outLongitude;
     return false;
 #endif
 }
-
 
 void WeatherRefreshWorker() {
     int consecutiveFailures = 0;
@@ -1186,8 +923,9 @@ void WeatherRefreshWorker() {
             const int fetchMode = g_syncMode.load();
             const int fetchPreset = g_activePreset.load();
             int code = -1;
+            double fetchLatitude = 0.0, fetchLongitude = 0.0;
             const unsigned int controlGeneration = g_syncControlGeneration.load();
-            fetchSucceeded = FetchWeatherCode(code);
+            fetchSucceeded = FetchWeatherCode(code, fetchLatitude, fetchLongitude);
 
             // Settings can change while a provider request is blocked. Discard
             // its result even if the user toggled sync off and back on before
@@ -1227,22 +965,32 @@ void WeatherRefreshWorker() {
                             g_weatherPrecipitationTenths.load());
                         RTWMLSSetInt("cached_weather_cloud_cover",
                             g_weatherCloudCover.load());
-                        RTWMLSSetInt("cached_weather_wind_speed",
-                            g_weatherWindSpeed.load());
-                        RTWMLSSaveFile();
+                        const char* cacheKeys[] = {
+                            "cached_weather_code", "cached_weather_timestamp",
+                            "cached_weather_precip_tenths", "cached_weather_cloud_cover",
+                            "cached_weather_wind_speed", "cached_weather_lat_e5",
+                            "cached_weather_lon_e5"
+                        };
+                        const int32_t cacheValues[] = {
+                            code, static_cast<int32_t>(std::time(nullptr)),
+                            g_weatherPrecipitationTenths.load(), g_weatherCloudCover.load(),
+                            g_weatherWindSpeed.load(),
+                            static_cast<int32_t>(std::lround(fetchLatitude * 100000.0)),
+                            static_cast<int32_t>(std::lround(fetchLongitude * 100000.0))
+                        };
+                        RTWMLSSetIntsAndSave(cacheKeys, cacheValues, 7);
                     }
                     if (g_lastWeatherCommandTarget.load() != mappedWeather) {
                         // Queue the final native GTA target, not the provider WMO
                         // code. The game thread must apply exactly the decision
                         // made from this request's location-specific telemetry.
-                        g_pendingWeatherGeneration.store(fetchGeneration);
-                        g_pendingGtaWeather.store(static_cast<int>(mappedWeather));
+                        QueueWeatherCommand(fetchGeneration, static_cast<int>(mappedWeather));
                         // Recheck after publishing: a preset/mode switch racing
                         // this store must never let an obsolete target reach the
                         // game thread.
                         if (fetchGeneration != g_locationConfigGeneration.load()) {
-                            int expectedTarget = static_cast<int>(mappedWeather);
-                            g_pendingGtaWeather.compare_exchange_strong(expectedTarget, -1);
+                            ClearPendingWeatherCommandIfMatches(
+                                fetchGeneration, static_cast<int>(mappedWeather));
                             RTWInfo("Discarded weather target because location changed during queue publication.");
                         } else {
                             RTWInfo("Validated preset/device weather queued: mode=%s, preset=%d, GTA target=%d, WMO=%d, precipitation=%.1f mm, cloud=%d%%.",
@@ -1273,18 +1021,16 @@ void WeatherRefreshWorker() {
             ++consecutiveFailures;
             // Exponential backoff capped at 15 minutes. Add small jitter so
             // repeated retries do not synchronize into a tight retry pattern.
-            const int retryDelays[] = {60, 120, 240, 480, 900};
-            const int retryIndex = std::min(consecutiveFailures - 1, 4);
-            const int baseDelay = retryDelays[retryIndex];
+            const int baseDelay = rtw::RetryDelaySeconds(static_cast<unsigned int>(consecutiveFailures));
             std::uniform_int_distribution<int> jitterPercent(-10, 10);
-            delaySeconds = std::max(30, baseDelay +
-                (baseDelay * jitterPercent(jitter)) / 100);
+            delaySeconds = std::min(300, std::max(30, baseDelay +
+                (baseDelay * jitterPercent(jitter)) / 100));
             if (presetTimezoneStillMissing && fetchSucceeded) {
                 RTWInfo("Weather fetched but preset timezone is missing or provisional; refresh retry in about %d seconds.",
                         delaySeconds);
             } else {
-                RTWInfo("Sync request failed; adaptive retry %d scheduled in about %d seconds.",
-                        consecutiveFailures, delaySeconds);
+                RTWInfo("Sync request failed; one retry is scheduled in about %d seconds (backoff capped at 5 minutes).",
+                        delaySeconds);
             }
         } else if (fetchSucceeded) {
             consecutiveFailures = 0;
@@ -1293,63 +1039,6 @@ void WeatherRefreshWorker() {
         nextRefresh = std::chrono::steady_clock::now() +
                       std::chrono::seconds(delaySeconds);
     }
-}
-
-void RestoreOfflineForecastAndAstronomy() {
-    if (!aml) return;
-    int32_t code = -1, chance = -1, timestamp = 0;
-    if (RTWMLSGetInt("rtw_forecast_weather_code", &code) &&
-        RTWMLSGetInt("rtw_forecast_precip_probability", &chance) &&
-        code >= 0 && code <= 99 && chance >= 0 && chance <= 100) {
-        RTWMLSGetInt("rtw_forecast_timestamp", &timestamp);
-        const std::time_t now = std::time(nullptr);
-        const long long age = timestamp > 0 && now >= timestamp
-            ? static_cast<long long>(now) - timestamp : -1;
-        RTWInfo("Offline forecast restored: WMO %d, precipitation chance %d%%, age %lld hours.",
-                     code, chance, age >= 0 ? age / 3600 : -1LL);
-    } else {
-        RTWInfo("No valid offline forecast cache is available yet.");
-    }
-    int32_t sunrise = -1, sunset = -1;
-    const bool hasSunrise = RTWMLSGetInt("rtw_sunrise_utc_min", &sunrise);
-    const bool hasSunset = RTWMLSGetInt("rtw_sunset_utc_min", &sunset);
-    if (hasSunrise && hasSunset && sunrise >= 0 && sunrise < 1440 &&
-        sunset >= 0 && sunset < 1440)
-        RTWInfo("Offline solar data restored: sunrise UTC %02d:%02d, sunset UTC %02d:%02d.",
-                     sunrise / 60, sunrise % 60, sunset / 60, sunset % 60);
-
-    int32_t tempMax = 0, tempMin = 0, rainChance = -1, uvMax = -1;
-    const bool hasMax = RTWMLSGetInt("rtw_forecast_temp_max_tenths", &tempMax);
-    const bool hasMin = RTWMLSGetInt("rtw_forecast_temp_min_tenths", &tempMin);
-    RTWMLSGetInt("rtw_forecast_precip_probability", &rainChance);
-    RTWMLSGetInt("rtw_forecast_uv_max_tenths", &uvMax);
-    if (hasMax && hasMin && tempMax >= -1000 && tempMax <= 700 &&
-        tempMin >= -1000 && tempMin <= 700)
-        RTWInfo("Offline forecast temperatures restored: max %.1f C, min %.1f C.",
-                     tempMax / 10.0, tempMin / 10.0);
-    if (rainChance >= 0 && rainChance <= 100)
-        RTWInfo("Offline precipitation probability restored: %d%%.", rainChance);
-    if (uvMax >= 0 && uvMax <= 200)
-        RTWInfo("Offline daily maximum UV index restored: %.1f.", uvMax / 10.0);
-
-    int32_t localSunrise = -1, localSunset = -1;
-    if (RTWMLSGetInt("rtw_sunrise_local_min", &localSunrise) &&
-        RTWMLSGetInt("rtw_sunset_local_min", &localSunset) &&
-        localSunrise >= 0 && localSunrise < 1440 &&
-        localSunset >= 0 && localSunset < 1440)
-        RTWInfo("Offline local solar times restored: sunrise %02d:%02d, sunset %02d:%02d.",
-                     localSunrise / 60, localSunrise % 60,
-                     localSunset / 60, localSunset % 60);
-
-    int32_t currentTemp = 0, feelsLike = 0, humidity = -1, pressure = 0;
-    if (RTWMLSGetInt("rtw_current_temp_tenths", &currentTemp))
-        RTWInfo("Offline current temperature restored: %.1f C.", currentTemp / 10.0);
-    if (RTWMLSGetInt("rtw_current_apparent_tenths", &feelsLike))
-        RTWInfo("Offline apparent temperature restored: %.1f C.", feelsLike / 10.0);
-    if (RTWMLSGetInt("rtw_current_humidity", &humidity) && humidity >= 0 && humidity <= 100)
-        RTWInfo("Offline relative humidity restored: %d%%.", humidity);
-    if (RTWMLSGetInt("rtw_current_pressure_tenths", &pressure) && pressure > 0)
-        RTWInfo("Offline sea-level pressure restored: %.1f hPa.", pressure / 10.0);
 }
 
 void StartWeatherRefreshWorker() {
@@ -1381,9 +1070,11 @@ DECL_HOOKv(ClockUpdate) {
         // The worker/cache path already mapped this exact location's WMO and
         // telemetry to a native GTA target. Do not map it again here using
         // mutable global telemetry that may belong to a later refresh.
-        const int mappedWeather = g_pendingGtaWeather.exchange(-1);
-        if (mappedWeather >= 0) {
-            const unsigned int queuedGeneration = g_pendingWeatherGeneration.load();
+        const uint64_t packedWeather = g_pendingWeatherCommand.exchange(
+            kNoPendingWeatherCommand, std::memory_order_acq_rel);
+        if (packedWeather != kNoPendingWeatherCommand) {
+            const int mappedWeather = static_cast<int>(static_cast<uint32_t>(packedWeather));
+            const unsigned int queuedGeneration = static_cast<unsigned int>(packedWeather >> 32);
             if (queuedGeneration != g_locationConfigGeneration.load()) {
                 RTWInfo("Discarded stale queued weather target %d from an old preset/mode generation.",
                         mappedWeather);
@@ -1421,91 +1112,74 @@ DECL_HOOKv(ClockUpdate) {
 
 void QueueCachedWeather() {
     if (!aml || !g_enabled.load() || !g_syncWeather.load()) return;
-
-    int cachedCode = -1;
-    int cachedPrecipTenths = 0;
-    int cachedCloudCover = 50;
-    int cachedWindSpeed = 0;
+    int cachedCode = -1, cachedPrecipTenths = 0, cachedCloudCover = 50, cachedWindSpeed = 0;
     long long age = -1;
-
     if (g_syncMode.load() == 1) {
         double latitude = 0.0, longitude = 0.0;
         const int preset = g_activePreset.load();
         if (!GetPresetCoordinates(preset, latitude, longitude) ||
-            !LoadPresetWeatherCache(preset, latitude, longitude,
-                                    cachedCode, cachedPrecipTenths,
-                                    cachedCloudCover, cachedWindSpeed, age)) {
-            RTWInfo("No valid location-matched weather cache for active preset %d.",
-                    preset);
+            !LoadPresetWeatherCache(preset, latitude, longitude, cachedCode,
+                cachedPrecipTenths, cachedCloudCover, cachedWindSpeed, age)) {
+            RTWInfo("No valid location-matched weather cache for active preset %d.", preset);
             return;
         }
     } else {
-        int32_t value = -1, timestamp = 0;
-        if (!RTWMLSGetInt("cached_weather_code", &value) ||
-            !rtw::IsSupportedWmoCode(static_cast<int>(value))) {
-            RTWInfo("No valid device weather cache.");
+        const char* keys[] = {
+            "cached_weather_code", "cached_weather_timestamp",
+            "cached_weather_precip_tenths", "cached_weather_cloud_cover",
+            "cached_weather_wind_speed", "cached_weather_lat_e5", "cached_weather_lon_e5"
+        };
+        int32_t values[7]{};
+        if (!RTWMLSGetInts(keys, values, 7)) {
+            RTWInfo("No complete location-tagged device weather cache is available.");
             return;
         }
-        cachedCode = static_cast<int>(value);
-        const bool hasTimestamp =
-            RTWMLSGetInt("cached_weather_timestamp", &timestamp);
+        const char* geoKeys[] = {
+            "rtw_device_lat_e5", "rtw_device_lon_e5", "rtw_device_coordinates_timestamp"
+        };
+        int32_t geo[3]{};
+        if (!RTWMLSGetInts(geoKeys, geo, 3) || values[5] != geo[0] || values[6] != geo[1]) {
+            RTWInfo("Device weather cache rejected: cached weather and device coordinates do not match.");
+            return;
+        }
         const std::time_t now = std::time(nullptr);
-        age = hasTimestamp && timestamp > 0 && now >= timestamp
-            ? static_cast<long long>(now) - timestamp : -1;
-
-        int32_t cachedPrecip = 0, cachedCloud = 50, cachedWind = 0;
-        // Older cache formats did not persist all telemetry. Keep conservative
-        // defaults for missing fields, but reject values that are present and
-        // outside the validated provider ranges.
-        const bool hasPrecip =
-            RTWMLSGetInt("cached_weather_precip_tenths", &cachedPrecip);
-        const bool hasCloud =
-            RTWMLSGetInt("cached_weather_cloud_cover", &cachedCloud);
-        const bool hasWind =
-            RTWMLSGetInt("cached_weather_wind_speed", &cachedWind);
-        if ((hasPrecip && (cachedPrecip < 0 || cachedPrecip > 10000)) ||
-            (hasCloud && (cachedCloud < 0 || cachedCloud > 100)) ||
-            (hasWind && (cachedWind < 0 || cachedWind > 400))) {
-            RTWError("Device weather cache rejected: telemetry is outside validated ranges.");
+        if (now == static_cast<std::time_t>(-1) || values[1] <= 0 || values[1] > now ||
+            geo[2] <= 0 || geo[2] > now ||
+            static_cast<long long>(now) - geo[2] > 7LL * 86400LL) {
+            RTWInfo("Device weather cache rejected: timestamp or coordinate-cache age is invalid.");
             return;
         }
-        cachedPrecipTenths = static_cast<int>(cachedPrecip);
-        cachedCloudCover = static_cast<int>(cachedCloud);
-        cachedWindSpeed = static_cast<int>(cachedWind);
+        if (!rtw::IsSupportedWmoCode(values[0]) || values[2] < 0 || values[2] > 10000 ||
+            values[3] < 0 || values[3] > 100 || values[4] < 0 || values[4] > 400) {
+            RTWError("Device weather cache rejected: WMO or telemetry is outside validated ranges.");
+            return;
+        }
+        cachedCode = values[0]; cachedPrecipTenths = values[2];
+        cachedCloudCover = values[3]; cachedWindSpeed = values[4];
+        age = static_cast<long long>(now) - values[1];
     }
-
-    // Cached values are a local snapshot. Do not write them into shared live
-    // telemetry atomics: the network worker may be updating those concurrently.
     if (age < 0 || age > 24LL * 3600LL) {
         RTWInfo("Weather cache rejected: timestamp unknown, in the future, or older than 24 hours (age %lld minutes).",
                 age >= 0 ? age / 60 : -1LL);
         return;
     }
-
-    const short mapped = rtw::ToGtaWeather(
-        cachedCode, cachedPrecipTenths / 10.0, cachedCloudCover,
-        cachedWindSpeed, g_lastWeatherCommandTarget.load());
+    const short mapped = rtw::ToGtaWeather(cachedCode, cachedPrecipTenths / 10.0,
+        cachedCloudCover, cachedWindSpeed, g_lastWeatherCommandTarget.load());
     if (mapped < 0) {
-        RTWInfo("Cached WMO %d has no supported GTA mapping; cache will not be queued.",
-                cachedCode);
+        RTWInfo("Cached WMO %d has no supported GTA mapping; cache will not be queued.", cachedCode);
         return;
     }
-
     const unsigned int cacheGeneration = g_locationConfigGeneration.load();
     g_lastWeatherCode.store(cachedCode);
-    g_pendingWeatherGeneration.store(cacheGeneration);
-    g_pendingGtaWeather.store(static_cast<int>(mapped));
+    QueueWeatherCommand(cacheGeneration, static_cast<int>(mapped));
     if (cacheGeneration != g_locationConfigGeneration.load()) {
-        int expectedTarget = static_cast<int>(mapped);
-        g_pendingGtaWeather.compare_exchange_strong(expectedTarget, -1);
+        ClearPendingWeatherCommandIfMatches(cacheGeneration, static_cast<int>(mapped));
         RTWInfo("Discarded cached weather target because the active preset/mode changed during queue publication.");
         return;
     }
-
     RTWInfo("Fresh-enough cached weather queued: source=%s, preset=%d, WMO=%d, GTA target=%d, age=%lld minutes.",
             g_syncMode.load() == 1 ? "LOCATION_PRESET" : "DEVICE",
-            g_syncMode.load() == 1 ? g_activePreset.load() : 0,
-            cachedCode, mapped, age / 60);
+            g_syncMode.load() == 1 ? g_activePreset.load() : 0, cachedCode, mapped, age / 60);
 }
 void OnToggleChanged(int oldValue, int newValue, void* data) {
     const auto setting = static_cast<ToggleSetting>(reinterpret_cast<intptr_t>(data));
@@ -1522,7 +1196,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
                 RequestWeatherRefresh();
             }
             if (!enabled) {
-                g_pendingGtaWeather.store(-1);
+                ClearPendingWeatherCommand();
                 g_lastWeatherCommandTarget.store(-1);
             }
             break;
@@ -1547,12 +1221,12 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
                 RequestWeatherRefresh();
             }
             if (!g_syncWeather) {
-                g_pendingGtaWeather.store(-1);
+                ClearPendingWeatherCommand();
                 g_lastWeatherCommandTarget.store(-1);
             }
             break;
         case ToggleSetting::SyncMode: {
-            g_pendingGtaWeather.store(-1);
+            ClearPendingWeatherCommand();
             g_lastWeatherCommandTarget.store(-1);
             g_syncMode.store(newValue);
             g_locationConfigGeneration.fetch_add(1);
@@ -1571,7 +1245,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
             break;
         }
         case ToggleSetting::ActivePreset: {
-            g_pendingGtaWeather.store(-1);
+            ClearPendingWeatherCommand();
             g_lastWeatherCommandTarget.store(-1);
             const int preset = newValue + 1;
             g_activePreset.store(preset);
@@ -1604,7 +1278,7 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
     RTWMLSSaveFile();
 
     if (!g_enabled || !g_syncWeather) {
-        g_pendingGtaWeather.store(-1);
+        ClearPendingWeatherCommand();
         g_lastWeatherCommandTarget.store(-1);
     } else if (setting == ToggleSetting::Enable ||
                setting == ToggleSetting::SyncWeather ||
@@ -1754,7 +1428,6 @@ ON_ALL_MODS_LOAD() {
         RTWError("Target verification failed: SA Utils must identify this exact libGTASA.so as GTA SA 2.10. Fixed-RVA clock/weather functions are disabled.");
     }
 
-    RestoreOfflineForecastAndAstronomy();
     if (g_syncWeather && g_enabled) {
         // Apply cached current weather immediately as fallback while the worker fetches online data.
         QueueCachedWeather();

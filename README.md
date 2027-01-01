@@ -11,7 +11,7 @@ ARM64 AML plugin source for GTA:SA Android 2.10.
 - Checks for weather changes on a configurable 5, 15, 30, or 60-minute interval using a background worker; only changed weather is applied on the game thread, keeping network I/O out of the frame hook.
 - Uses GTA's native `FORCE_WEATHER` opcode (01B5) on the game thread when the mapped target changes. This lets `CWeather::Update` perform its built-in interpolation; the plugin does not call `FORCE_WEATHER_NOW` (01B6), inject intermediate IDs, or add graphics/rendering hooks.
 - Stores the last successfully fetched weather code in AML persistent storage for offline fallback.
-- Caches validated current-weather telemetry and daily forecast diagnostics for offline inspection through AML storage.
+- Caches validated current-weather telemetry and location-tagged weather results for offline startup fallback.
 - Does not require GTA:SA location permission: Device mode estimates location from the public IP address; Location Preset mode reads coordinates from the INI.
 
 ## Sync modes and location presets
@@ -52,9 +52,9 @@ Set `SyncMode` to `DEVICE` or `LOCATION_PRESET`. Each `Preset1` through `Preset1
 - Requires AML 1.2.3 or newer (the plugin uses `GetInternalPath`, introduced in AML 1.2.3).
 - Requires SA Utils 1.5.1.0 or newer for the in-game settings tab.
 - Game function RVAs are specific to that exact `libGTASA.so`; other game builds may not be compatible.
-- Weather is checked online at startup and at the selected 5/15/30/60-minute interval while enabled. Failed requests use bounded retry delays (1, 2, 4, 8, then 15 minutes) before returning to the selected refresh interval. If the reported weather changes, it is queued and applied on the game thread. The last successful values are cached and used offline; offline mode cannot detect new real-world changes.
+- Weather is checked online at startup and at the selected 5/15/30/60-minute interval while enabled. Failed requests use bounded retry delays (1, 2, 4, then 5 minutes maximum) before returning to the selected refresh interval. If the reported weather changes, it is queued and applied on the game thread. The last successful values are cached and used offline; offline mode cannot detect new real-world changes.
 - Weather target changes use GTA's own weather interpolation. The timing and visual result remain controlled by the game's weather clock and timecycle; weather application is disabled if the required ClockUpdate hook could not be installed. The plugin does not alter SkyGfx shaders, post-processing, fog rendering, bloom, or other graphics pipelines.
-- Cached forecast and astronomy values are logged/restored for offline diagnostics; this build does not add an in-game forecast display or change GTA's moon/solar lighting visuals.
+- Forecast, sunrise/sunset, astronomy, HUD, and graphics features are not part of the current plugin scope.
 - Weather code mapping to GTA:SA weather IDs is approximate.
 - The clock correction change compiles for ARM64 but still requires on-device testing of Wanted/Busted respawns. No claim of runtime verification is made.
 
@@ -80,15 +80,16 @@ Build revision: adds Device (public-IP approximate geolocation) and Location Pre
 The current Open-Meteo response includes WMO weather code, precipitation, cloud cover, and 10 m wind speed. The mapping now uses semantic GTA SA weather IDs: sunny (1), cloudy (4), rainy (8), and foggy (9). GTA SA has no native snow weather preset, so snow is represented by cloudy. Thunderstorm WMO codes map to the native rainy state, whose game weather logic can produce lightning; there is no separate generic thunderstorm preset. These are regional timecycle presets, so the visual palette is approximate outside their original regions. The plugin compares the mapped GTA weather target, not only the WMO code, so equivalent conditions do not trigger duplicate commands.
 
 
-## Extended weather data and refresh controls
-- Select the automatic weather refresh interval in the SA Utils tab: 5, 15, 30, or 60 minutes. The selection is saved in the plugin INI.
-- Current telemetry cached from Open-Meteo: temperature, apparent temperature, relative humidity, sea-level pressure, wind direction, UV index, and day/night flag.
-- Daily forecast cache: weather code, maximum precipitation probability, maximum/minimum temperature, and maximum UV index.
-- Sunrise and sunset local clock times are stored separately from the UTC solar calculation.
-- Offline values are restored and reported in the AML log. They are informational cache data, not an in-game HUD or lighting overhaul.
+## Network efficiency and offline behavior
+- Normal weather refresh uses one compact Open-Meteo current-condition response containing only WMO weather code, precipitation, cloud cover, wind speed, and the preset timezone offset. Daily forecast and unused meteorological fields are not requested.
+- When Location Preset mode has Sync Weather disabled but Sync Time enabled, a small timezone-only Open-Meteo request is used. No second timezone provider is queried.
+- Device-mode public-IP coordinates are cached for 24 hours. A matching cache up to seven days old may be used provisionally if geolocation providers fail. This remains an approximate carrier/VPN-aware public-IP location, not GPS.
+- Weather cache is location-tagged and accepted for offline startup fallback only when no older than 24 hours. Preset cache is coordinate-matched; Device cache must match its saved public-IP coordinate.
+- Failed requests use a bounded retry schedule of 1, 2, 4, then 5 minutes maximum, with small jitter. A successful request resets the backoff. No separate connectivity probe is sent.
+- The pinned AML interface exposes whether file downloads are enabled and the configured download timeout, but no network-connectivity callback. Therefore an internet return is picked up by the next scheduled retry; an immediate refresh at the exact instant connectivity returns cannot be guaranteed without adding a separate Android connectivity integration.
+- Offline or failed API requests do not issue a replacement weather command. The current GTA weather is left alone; a recent valid cache may be queued on startup.
 
 
-- Weather request retries use bounded backoff (1, 2, 4, 8, and 15 minutes) after failures, reducing the chance that a temporary outage leaves the plugin waiting for the full configured interval. In Location Preset mode, a weather-only fallback does not count as successful timezone synchronization; retries continue until a valid UTC offset is obtained.
 
 ## Reliability audit updates
 - Invalid or non-numeric `wttr.in` fallback weather codes are rejected instead of being interpreted as clear weather.
@@ -215,3 +216,13 @@ The current Open-Meteo response includes WMO weather code, precipitation, cloud 
 - Keeps the existing first-run behavior: a preset with no valid timezone cache temporarily uses Android device-local time; once a validated preset offset is obtained, ClockUpdate switches to that preset offset. Empty presets do not block clock fallback and are not treated as valid weather locations.
 - Keeps the fixed GTA SA 2.10 ARM64 ClockUpdate RVA, native weather opcode 01B5, worker-thread boundary, and library filename unchanged.
 - This patch improves diagnostics and stale-response reporting; it does not add a new Main Menu hook or guarantee a specific menu-frame synchronization time. Build checks are not a substitute for device runtime testing.
+
+
+## Version 0.19.2 — low-data network and handoff stability
+- Removes forecast, sunrise/sunset, astronomy, and unused current-metric retrieval from the live weather path. Weather sync now requests only current WMO, precipitation, cloud cover, and wind speed; preset timezone is read from the same response.
+- Uses one timezone-only Open-Meteo request only when preset clock sync is enabled without weather sync. The TimeAPI.io serial fallback and wttr.in weather fallback are removed to avoid extra provider requests and stacked timeouts; failed requests preserve the last known GTA weather.
+- Caches Device-mode public-IP coordinates for 24 hours, allows a matching cache up to seven days old as an offline fallback, and tags Device weather cache with the coordinate identity so it cannot silently be reused for a different saved location.
+- Batches related AML MLS cache reads/writes under one plugin mutex and packs weather target plus location generation into one atomic handoff, preventing a target/generation mismatch between the worker and game thread.
+- Caps network retry backoff at five minutes. The pinned AML API has no network-connectivity callback, so reconnection is detected by the next scheduled retry rather than a guaranteed instant event-triggered refresh. No extra ping/probe request is sent.
+- Adds a complete file-log session header with date, weekday, and 24-hour local time. The existing ClockUpdate RVA, native weather opcode 01B5, Device default, preset defaults, and graphics boundary remain unchanged.
+- CI still verifies the ARM64 ELF and AML exports; this does not replace runtime testing on the target phone/game build.
