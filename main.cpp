@@ -21,7 +21,7 @@
 #include <thread>
 #include <system_error>
 
-MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19.5, Rayy)
+MYMODCFG(net.gtasa.realtimeworld, RealTime World, 0.19.6, Rayy)
 NEEDGAME(com.rockstargames.gtasa)
 
 BEGIN_DEPLIST()
@@ -211,6 +211,8 @@ void ClearPendingWeatherCommandIfMatches(unsigned int generation, int target) {
         std::memory_order_acq_rel, std::memory_order_acquire);
 }
 std::atomic<int> g_lastClockLogStamp{-1};
+// 0=device local, 1=preset using device fallback, 2=preset UTC offset active.
+std::atomic<int> g_lastClockSource{-1};
 std::atomic<int64_t> g_lastClockErrorLogMs{0};
 std::atomic<int> g_lastWeatherCode{-1};
 std::atomic<int> g_lastWeatherCommandTarget{-1};
@@ -754,15 +756,20 @@ bool SyncClock() {
         return false;
     }
     g_lastClockErrorLogMs.store(0);
-    if (g_syncMode.load() == 1 &&
-        !IsPresetTimezoneReadyForCurrentLocation()) {
-        static std::atomic<bool> fallbackLogged{false};
-        if (!fallbackLogged.exchange(true))
-            RTWInfo("Preset timezone is not ready; initial clock sync is using Android device time until the preset offset becomes available.");
-    } else {
-        static std::atomic<bool> presetSourceLogged{false};
-        if (g_syncMode.load() == 1 && !presetSourceLogged.exchange(true))
-            RTWInfo("Preset timezone is ready; clock sync is using the active preset offset.");
+    const bool presetMode = g_syncMode.load() == 1;
+    const bool presetOffsetReady = presetMode && IsPresetTimezoneReadyForCurrentLocation();
+    const int clockSource = !presetMode ? 0 : (presetOffsetReady ? 2 : 1);
+    const int previousClockSource = g_lastClockSource.exchange(clockSource);
+    if (previousClockSource != clockSource) {
+        if (clockSource == 0) {
+            RTWInfo("Clock source changed: Android device local timezone.");
+        } else if (clockSource == 1) {
+            RTWInfo("Clock source changed: Android device local-time fallback (preset %d timezone unavailable).",
+                    g_activePreset.load());
+        } else {
+            RTWInfo("Clock source changed: active preset %d UTC offset %+d seconds.",
+                    g_activePreset.load(), g_presetUtcOffset.load());
+        }
     }
 
     // GTA scripts can overwrite the hour during Wanted/Busted respawn flows
@@ -830,8 +837,12 @@ bool FetchWeatherCode(int& code, double& outLatitude, double& outLongitude) {
     RTWInfo("Current-weather request started: provider=Open-Meteo, mode=%s, preset=%d.",
             requestMode == 1 ? "LOCATION_PRESET" : "DEVICE",
             requestMode == 1 ? requestPreset : 0);
+    const auto requestStarted = std::chrono::steady_clock::now();
     if (!aml->DownloadFileToData(url, response, sizeof(response))) {
-        RTWInfo("Open-Meteo current-weather request failed; retaining the last known GTA weather.");
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - requestStarted).count();
+        RTWError("Open-Meteo current-weather transport failed after %lld ms; retaining last known GTA weather.",
+                 static_cast<long long>(elapsedMs));
         return false;
     }
     if (requestGeneration != g_locationConfigGeneration.load() ||
@@ -880,8 +891,11 @@ bool FetchWeatherCode(int& code, double& outLatitude, double& outLongitude) {
     if (requestMode == 1)
         SavePresetWeatherCache(requestPreset, code, g_weatherPrecipitationTenths.load(),
             g_weatherCloudCover.load(), g_weatherWindSpeed.load(), latitude, longitude);
-    RTWInfo("Current weather validated: WMO=%d, precipitation=%.1f mm, cloud=%d%%, wind=%.1f km/h.",
-            code, precipitation, static_cast<int>(std::lround(cloudCover)), windSpeed);
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - requestStarted).count();
+    RTWInfo("Current weather validated in %lld ms: WMO=%d, precipitation=%.1f mm, cloud=%d%%, wind=%.1f km/h.",
+            static_cast<long long>(elapsedMs), code, precipitation,
+            static_cast<int>(std::lround(cloudCover)), windSpeed);
     return true;
 #else
     (void)code; (void)outLatitude; (void)outLongitude;
@@ -987,11 +1001,12 @@ void WeatherRefreshWorker() {
                                 fetchGeneration, static_cast<int>(mappedWeather));
                             RTWInfo("Discarded weather target because location changed during queue publication.");
                         } else {
-                            RTWInfo("Validated preset/device weather queued: mode=%s, preset=%d, GTA target=%d, WMO=%d, precipitation=%.1f mm, cloud=%d%%.",
+                            RTWInfo("Weather mapping: WMO %d -> GTA target %d; mode=%s, preset=%d, precipitation=%.1f mm, cloud=%d%%, wind=%d km/h.",
+                                code, mappedWeather,
                                 fetchMode == 1 ? "LOCATION_PRESET" : "DEVICE",
-                                fetchMode == 1 ? fetchPreset : 0, mappedWeather, code,
+                                fetchMode == 1 ? fetchPreset : 0,
                                 g_weatherPrecipitationTenths.load() / 10.0,
-                                g_weatherCloudCover.load());
+                                g_weatherCloudCover.load(), g_weatherWindSpeed.load());
                         }
                     } else {
                         RTWInfo("Mapped GTA weather unchanged at target %d; no in-game update needed.",
@@ -1221,6 +1236,12 @@ void OnToggleChanged(int oldValue, int newValue, void* data) {
     }
     if (setting == ToggleSetting::SyncMode && newValue != 0 && newValue != 1) {
         RTWError("Rejected invalid SyncMode callback value %d; expected 0 or 1.",
+                 newValue);
+        return;
+    }
+    if (setting == ToggleSetting::RefreshInterval &&
+        (newValue < 0 || newValue > 3)) {
+        RTWError("Rejected invalid Weather Refresh Interval callback index %d; expected 0..3.",
                  newValue);
         return;
     }
