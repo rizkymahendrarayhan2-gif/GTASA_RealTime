@@ -92,10 +92,11 @@ bool TryInitFileLogAt(const char* base, const char* label, bool writeEnabled) {
         if (local.tm_wday >= 0 && local.tm_wday <= 6) day = kDays[local.tm_wday];
     }
     std::fprintf(f,
-        "\n==================================================\n"
+        "==================================================\n"
         "RealTime World - Session Started\n"
         "Date       : %s\nDay        : %s\nTime       : %s (24-hour, device local)\n"
-        "Log source : %s\n==================================================\n",
+        "Log source : %s\n\n"
+        "==================================================\n\n",
         date, day, clock, label);
     std::fclose(f);
     return true;
